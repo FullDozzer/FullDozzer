@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Дизайн: монохромная палитра, логотип в шапке, картинки меню.
+"""Дизайн: новогодняя палитра, логотип в шапке, картинки меню.
 
 Ключевые обещания, которые здесь закреплены тестами:
 
-  * палитра полностью монохромная — цветовых акцентов нет ни в одной
-    константе рендера;
+  * палитра новогодняя — кремовый холст, фирменный красный, ёлочный
+    зелёный и золотой; посторонних оттенков в константах рендера нет;
   * в шапке карточки расписания стоит логотип, а не иконка календаря;
   * экраны меню (главное меню, выбор группы, преподаватели, читы,
     уведомления, помощь, рассылка) уходят картинкой с подписью и
@@ -69,8 +69,8 @@ class TestBrandAssets(unittest.TestCase):
     def test_menu_card_has_logo_chip_with_title(self):
         card = menu_art.menu_card("menu", "Меню")
         self.assertEqual(card.size, (menu_art.CARD_WIDTH, menu_art.CARD_HEIGHT))
-        # плашка в левом нижнем углу: графитовая, с белым логотипом
-        self.assertEqual(card.getpixel((60, menu_art.CARD_HEIGHT - 60)), menu_art.INK)
+        # плашка в левом нижнем углу: красная, с белым логотипом
+        self.assertEqual(card.getpixel((60, menu_art.CARD_HEIGHT - 60)), menu_art.BRAND)
         self.assertEqual(card.getpixel((menu_art.CARD_WIDTH - 10, 10)),
                          menu_art.scene("menu").getpixel(
                              (menu_art.CARD_WIDTH - 10, 10)))
@@ -86,24 +86,35 @@ class TestBrandAssets(unittest.TestCase):
         self.assertIn("COPY assets ./assets", dockerfile)
 
 
-class TestMonochromePalette(unittest.TestCase):
-    def test_render_palette_has_no_hue(self):
+class TestNewYearPalette(unittest.TestCase):
+    def test_render_palette_is_new_year(self):
         names = [name for name in dir(bot)
                  if (name.startswith("S_") or name.startswith("COL_"))
                  and isinstance(getattr(bot, name), str)
                  and HEX.match(getattr(bot, name))]
         self.assertGreater(len(names), 25)
+        # фирменный красный и кремовый фон — как на новогоднем референсе
+        self.assertEqual(bot.S_PURPLE, "#B43325")
+        self.assertEqual(bot.COL_ACCENT, "#B43325")
+        self.assertEqual(bot.S_BG, "#FEF1D7")
+        self.assertEqual(bot.COL_BG, "#FEF1D7")
+        # все цвета палитры — из новогодней гаммы: холодных серых
+        # (r == g == b, кроме белого) в палитре нет
         for name in names:
             value = getattr(bot, name)
             red, green, blue = (int(value[i:i + 2], 16) for i in (1, 3, 5))
-            self.assertTrue(red == green == blue,
-                            f"{name}={value} — цветной акцент в монохроме")
+            self.assertFalse(red == green == blue and value != "#FFFFFF",
+                             f"{name}={value} — холодный серый вне новогодней палитры")
 
-    def test_statuses_differ_by_contrast_not_hue(self):
-        # «добавлено» — единственная плотная тёмная плашка среди статусов.
-        self.assertEqual(bot.S_GREEN, bot.S_PURPLE)
+    def test_statuses_differ_by_hue(self):
+        # «добавлено» — ёлочный зелёный, «изменено» — золотой,
+        # «отменено» — красный шар; все три различимы между собой.
+        self.assertNotEqual(bot.S_GREEN, bot.S_PURPLE)
+        self.assertNotEqual(bot.S_AMBER, bot.S_PURPLE)
+        self.assertNotEqual(bot.S_GREEN, bot.S_AMBER)
         self.assertNotEqual(bot.S_GREEN, bot.S_GREEN_L)
         self.assertNotEqual(bot.S_RED_PILL, bot.S_CARD)
+        self.assertNotEqual(bot.S_AMBER_L, bot.S_RED_L)
 
     def test_no_color_emoji_in_bot_texts(self):
         source = (ROOT / "bot.py").read_text(encoding="utf-8")
@@ -128,7 +139,7 @@ class TestScheduleHeaderLogo(DBTestCase):
         logo = logos[0]
         self.assertEqual(logo["id"], "header:logo")
         self.assertEqual(logo["color"], "#FFFFFF")
-        # плашка под логотипом — графитовая
+        # плашка под логотипом — красная
         badge = next(op for op in plan["ops"] if op.get("id") == "header:icon:bg")
         self.assertEqual(badge["fill"], bot.S_PURPLE)
         self.assertLess(logo["box"][0], badge["box"][2])
@@ -148,9 +159,9 @@ class TestScheduleHeaderLogo(DBTestCase):
         x0, y0, x1, y1 = (int(round(v)) for v in logo["box"])
         with Image.open(path) as image:
             crop = image.convert("L").crop((x0, y0, x1, y1))
-        # белый штрих на графитовой плашке: есть и светлые, и тёмные пиксели
+        # белый штрих на красной плашке: есть и светлые, и тёмные пиксели
         self.assertGreater(crop.getextrema()[1], 235)
-        self.assertLess(crop.getextrema()[0], 60)
+        self.assertLess(crop.getextrema()[0], 80)
 
 
 class FileIdMessage(RecordingMessage):
