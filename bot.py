@@ -9,7 +9,7 @@ Telegram-бот расписания всех групп и преподават
   вертикальная карточка шириной 1080. Высота — динамическая: холст
   подгоняется под количество пар, число подгрупп в паре, длину предметов
   и строки изменений (см. choose_plan). Карточка пары: номер, время,
-  предмет, преподаватель и лавандовая колонка аудитории («Ауд.» + крупный
+  предмет, преподаватель и светло-красная колонка аудитории («Ауд.» + крупный
   код комнаты); изменения и отмены показываются внутри карточки пары.
 - Поддержка подписок (SQLite), фоновый мониторинг изменений.
 - Работает в Docker, кодировка UTF-8.
@@ -4700,22 +4700,23 @@ restore_group_catalog()
 # ============================================================
 
 # Палитра аналитических картинок (/status, график нагрузки, топ).
-# Монохром: графит на светло-сером, без цветовых акцентов.
-COL_BG = "#F2F2F2"
+# Новогодний дизайн: тёплый кремовый фон, фирменный красный акцент,
+# ёлочный зелёный и золотой — как на референсе.
+COL_BG = "#FEF1D7"
 COL_WHITE = "#FFFFFF"
-COL_INK = "#1D1D1D"
-COL_MUTED = "#6E6E6E"
-COL_ACCENT = "#1D1D1D"
-COL_ACCENT_LIGHT = "#E9E9E9"
-COL_GREEN = "#2B2B2B"
-COL_GREEN_LIGHT = "#ECECEC"
-COL_BORDER = "#E0E0E0"
-COL_WARN = "#5E5E5E"
-COL_WARN_LIGHT = "#EFEFEF"
-COL_RED = "#8C8C8C"
-COL_RED_LIGHT = "#F0F0F0"
+COL_INK = "#2B211C"
+COL_MUTED = "#7D6B5A"
+COL_ACCENT = "#B43325"
+COL_ACCENT_LIGHT = "#FDECEA"
+COL_GREEN = "#2F6B3E"
+COL_GREEN_LIGHT = "#E3F0E6"
+COL_BORDER = "#F0DDC0"
+COL_WARN = "#C47A1F"
+COL_WARN_LIGHT = "#FDF0D5"
+COL_RED = "#B43325"
+COL_RED_LIGHT = "#FDECEA"
 # Тень карточек аналитики (раньше была отдельной константой в коде).
-COL_SHADOW = "#E6E6E6"
+COL_SHADOW = "#E8D5B5"
 
 SUMMARY_MAX_LINES = 24
 SUMMARY_MAX_CHANGES = 20
@@ -4923,16 +4924,17 @@ def _change_summary_lines(changes: list) -> list:
 # РЕНДЕР КАРТОЧКИ РАСПИСАНИЯ (Telegram-first: один день — одна картинка)
 # ============================================================
 #
-# Дизайн (референс — спокойная лавандовая карточка дня, доведённая
+# Дизайн (референс — новогодняя тёплая карточка дня, доведённая
 # до плотности настоящего мобильного расписания):
-#   - фон — тёплый почти-белый с очень лёгкой лавандой;
+#   - фон — тёплый кремовый #FEF1D7, как на новогоднем референсе;
 #   - шапка компактная: «РАСПИСАНИЕ», группа, дата, бейдж «Сегодня»,
 #     счётчик занятий и прогресс — без лишней высоты;
-#   - карточка: номер в лавандовом круге, время (начало жирное, конец
-#     серое), предмет, преподаватель; справа — колонка аудитории;
+#   - карточка: номер в светло-красном круге, время (начало жирное,
+#     конец приглушённое), предмет, преподаватель; справа — колонка
+#     аудитории;
 #   - аудитория — самый быстрый ориентир: мелкая подпись «Ауд.»,
 #     код комнаты крупно и жирно, часы ниже приглушённо. Колонка
-#     одной ширины на всех карточках, лавандовая подложка, не зелёная;
+#     одной ширины на всех карточках, светло-красная подложка;
 #   - перемена — тихая пометка справа в строке времени;
 #   - отмена: та же карточка, без красного блока. Мягкая пилюля
 #     «Занятие отменено» рядом со временем и тонкий красный акцент;
@@ -4963,39 +4965,45 @@ def _change_summary_lines(changes: list) -> list:
 import math as _math
 
 # ------------------------------------------------------------
-# ПАЛИТРА: монохром — светло-серый холст, белые карточки, графит
+# ПАЛИТРА: новогодний дизайн — кремовый холст, белые карточки,
+# фирменный красный, ёлочный зелёный и золотой
 # ------------------------------------------------------------
-# Цветовые акценты убраны: статусы различаются контрастом и формой
-# (плотная тёмная плашка «добавлено», светлая «изменено», средне-серая
-# «отменено»), а не оттенком.
+# Статусы различаются цветом и формой: «добавлено» — плотная зелёная
+# плашка (ёлка), «изменено» — золотая (гирлянда), «отменено» —
+# красная (ёлочный шар). Имена S_PURPLE сохранены для совместимости,
+# значение — фирменный красный #B43325.
 
-S_BG         = "#F2F2F2"   # холст: мягкий светло-серый
-S_BG_LIGHT   = "#F8F8F8"   # диагональная подложка (светлее фона)
-S_BG_DEEP    = "#E9E9E9"   # диагональная подложка (чуть глубже)
+S_BG         = "#FEF1D7"   # холст: тёплый кремовый, как на референсе
+S_BG_LIGHT   = "#FFF5E0"   # диагональная подложка (светлее фона)
+S_BG_DEEP    = "#FCEBD0"   # диагональная подложка (чуть глубже)
 S_CARD       = "#FFFFFF"   # карточка пары
-S_INK        = "#1D1D1D"   # основной текст — графит, как логотип
-S_MUTED      = "#6E6E6E"   # второстепенный текст
-S_FAINT      = "#A8A8A8"   # самый тихий текст
-S_PURPLE     = "#2B2B2B"   # акцент: плотный графит (круг номера, шкала)
-S_PURPLE_D   = "#1D1D1D"   # текст статусов
-S_PURPLE_L   = "#F0F0F0"   # светлая плашка: круг номера, пилюли
-S_PURPLE_B   = "#DADADA"   # граница светлых плашек
-S_ROOM_BG    = "#E9E9E9"   # подложка колонки аудитории
-S_ROOM_LINE  = "#DEDEDE"   # тонкая граница колонки аудитории
-S_GREEN      = "#2B2B2B"   # статус «добавлено»: плотная тёмная плашка
-S_GREEN_D    = "#1D1D1D"
-S_GREEN_M    = "#7A7A7A"
-S_GREEN_L    = "#ECECEC"
-S_GREEN_B    = "#D4D4D4"
-S_RED        = "#9A9A9A"   # акцент отмены: средний серый
-S_RED_D      = "#4F4F4F"   # текст «Занятие отменено»
-S_RED_L      = "#F0F0F0"
-S_RED_PILL   = "#E4E4E4"   # фон пилюли «Занятие отменено»
-S_RED_B      = "#C8C8C8"
-S_BORDER     = "#E0E0E0"   # граница карточки
-S_SHADOW     = "#BEBEBE"   # очень мягкая тень
-S_TRACK      = "#E4E4E4"   # дорожка шкалы прогресса
-S_DIVIDER    = "#DCDCDC"   # разделитель колонок подвала
+S_INK        = "#2B211C"   # основной текст — тёплый графит
+S_MUTED      = "#7D6B5A"   # второстепенный текст
+S_FAINT      = "#B5A08A"   # самый тихий текст
+S_PURPLE     = "#B43325"   # фирменный красный (круг номера, шкала)
+S_PURPLE_D   = "#8F281C"   # тёмно-красный текст на светлом
+S_PURPLE_L   = "#FDECEA"   # светлая плашка: круг номера, пилюли
+S_PURPLE_B   = "#F0C4BC"   # граница светлых плашек
+S_ROOM_BG    = "#FDECEA"   # подложка колонки аудитории
+S_ROOM_LINE  = "#F0C4BC"   # тонкая граница колонки аудитории
+S_GREEN      = "#2F6B3E"   # статус «добавлено»: ёлочный зелёный
+S_GREEN_D    = "#1F4D2E"
+S_GREEN_M    = "#6B9A7A"
+S_GREEN_L    = "#E3F0E6"
+S_GREEN_B    = "#BFD8C6"
+S_RED        = "#B43325"   # акцент отмены: красный шар
+S_RED_D      = "#8F281C"   # текст «Занятие отменено»
+S_RED_L      = "#FDECEA"
+S_RED_PILL   = "#F9DAD6"   # фон пилюли «Занятие отменено»
+S_RED_B      = "#E8AFA6"
+S_AMBER      = "#C47A1F"   # статус «изменено»: золотой
+S_AMBER_D    = "#8F5A14"
+S_AMBER_L    = "#FDF0D5"
+S_AMBER_B    = "#E8CFA0"
+S_BORDER     = "#F0DDC0"   # граница карточки
+S_SHADOW     = "#E8D5B5"   # очень мягкая тёплая тень
+S_TRACK      = "#F3E2C7"   # дорожка шкалы прогресса
+S_DIVIDER    = "#EAD9BC"   # разделитель колонок подвала
 
 # ------------------------------------------------------------
 # ХОЛСТ
@@ -5814,7 +5822,7 @@ def _subgroup_caption(m: dict, x: float, y: float, w: float, text: str, *,
 
 
 # ------------------------------------------------------------
-# LAYOUT: колонка аудитории (лавандовая, код комнаты крупно)
+# LAYOUT: колонка аудитории (светло-красная, код комнаты крупно)
 # ------------------------------------------------------------
 
 def _fit_room_code(text: str, max_w: float, size: int) -> tuple:
@@ -5837,7 +5845,7 @@ def _fit_room_code(text: str, max_w: float, size: int) -> tuple:
 
 def _room_panel_ops(m: dict, item: dict, right_x: float, y: float,
                     max_w: float, *, uid: str, owner=None) -> tuple:
-    """Лавандовая колонка: «Ауд.» мелко, код комнаты крупно, часы тихо.
+    """Светло-красная колонка: «Ауд.» мелко, код комнаты крупно, часы тихо.
 
     Ширина фиксирована (room_col), правый край общий — колонка
     аудиторий совпадает на всех карточках дня.
@@ -5892,7 +5900,7 @@ def _room_panel_ops(m: dict, item: dict, right_x: float, y: float,
 
 def layout_change_band(m: dict, item: dict, x: float, y: float,
                        w: float) -> tuple:
-    """Плашка «что изменилось»: лавандовая, по ширине текста."""
+    """Плашка «что изменилось»: золотая, по ширине текста."""
     lines = list(item.get("change_lines") or [])
     if not lines:
         return [], 0.0
@@ -5912,7 +5920,7 @@ def layout_change_band(m: dict, item: dict, x: float, y: float,
         widest = max(widest, text_w)
         line_h = pen.line_h()
         ops.append(_text_op(pen, (x + pad_x, cursor, x + pad_x + text_w + 1,
-                                  cursor + line_h), text, S_PURPLE_D,
+                                  cursor + line_h), text, S_AMBER_D,
                             valign="middle", max_lines=1,
                             min_size=_type_floor("small"),
                             uid=f"{item['uid']}:band{index}",
@@ -5921,7 +5929,7 @@ def layout_change_band(m: dict, item: dict, x: float, y: float,
     height = cursor - m["panel_line_gap"] + pad_y - y
     band_w = min(w, widest + 2 * pad_x)
     ops.insert(0, _rect_op((x, y, x + band_w, y + height), m["row_radius"],
-                           fill=S_PURPLE_L, kind="band",
+                           fill=S_AMBER_L, kind="band",
                            uid=item["uid"] + ":band:bg",
                            owner=item["owner"]))
     return ops, height
@@ -6294,7 +6302,7 @@ def layout_header(m: dict, schedule, ctx: dict, title: Optional[str],
     text_x = x + badge_w + m["gap_badge"]
     left_w = max(200.0, right_x - 30 - text_x)
 
-    # --- логотип на графитовой плашке (вместо иконки календаря)
+    # --- логотип на красной плашке (вместо иконки календаря)
     ops.append(_rect_op((x, y, x + badge_w, y + badge_h),
                         badge_h * 0.28, fill=S_PURPLE, kind="icon",
                         uid="header:icon:bg", owner="header"))
@@ -6677,11 +6685,11 @@ def build_specs(schedule, changes: list, ctx: dict) -> list:
         if "removed" in kinds:
             tag, tag_fill, tag_bg = "ОТМЕНА", S_RED_D, S_RED_L
         elif "added" in kinds:
-            # «добавлено» — единственный статус с плотной тёмной плашкой:
-            # в монохроме его отличает именно контраст, а не оттенок.
+            # «добавлено» — единственный статус с плотной плашкой:
+            # ёлочный зелёный, как ёлка на новогоднем референсе.
             tag, tag_fill, tag_bg = "ДОБАВЛЕНО", S_CARD, S_GREEN
         elif "changed" in kinds:
-            tag, tag_fill, tag_bg = "ИЗМЕНЕНО", S_PURPLE_D, S_PURPLE_L
+            tag, tag_fill, tag_bg = "ИЗМЕНЕНО", S_AMBER_D, S_AMBER_L
         spec["tag"], spec["tag_fill"], spec["tag_bg"] = tag, tag_fill, tag_bg
         spec["teachers"] = _subgroup_shared_teacher(spec["raw"])
         spec["multi"] = (len(spec["items"]) > 1
@@ -7170,7 +7178,7 @@ def render_schedule_image(
       кропа не бывает никогда.
     - Одна картинка = одна дата. Никаких «сегодня + завтра» вместе.
     - Карточка пары: номер, время, предмет, преподаватель и аудитория —
-      лавандовая колонка с крупным кодом комнаты, не зелёная плашка.
+      светло-красная колонка с крупным кодом комнаты.
     - Отдельной колонки «Изменения» нет: ИЗМЕНЕНО/ДОБАВЛЕНО и пилюля
       «Занятие отменено» показываются внутри карточки соответствующей пары.
     - `changes=None` -> обычный день; `changes=[...]` -> карточки с
@@ -7596,7 +7604,7 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
 
 
 def _paste_logo(image: Image.Image, x: float, y: float, height: int,
-                color: str = COL_INK) -> None:
+                color: str = COL_ACCENT) -> None:
     """Логотип в PIL-рендерах аналитики (шапка картинки)."""
     logo = menu_art.logo_image(int(height), color)
     image.paste(logo, (int(round(x)), int(round(y))), logo)
@@ -8154,7 +8162,7 @@ def render_top_teachers_image(
 
     Список — по убыванию часов: место, ФИО, часы академическими часами,
     число пар и доля от общего времени группы. Три первых места — с
-    лавандовым акцентом, остальные — ровным списком. Высота картинки
+    красным акцентом, остальные — ровным списком. Высота картинки
     зависит от количества строк: 3 преподавателя — компактная карточка,
     10 — вытянутая.
     """
@@ -8442,7 +8450,7 @@ def render_announcement_image(username: str = "") -> Path:
     ops.append(_rect_op((CARD_X0, M, CARD_X1, H - M), 44, S_CARD, S_BORDER,
                         1.0, kind="card", uid="ann:card"))
 
-    # --- шапка: логотип на графитовой плашке + кикер ---
+    # --- шапка: логотип на красной плашке + кикер ---
     badge_pad = BADGE * 0.2
     ops.append(_rect_op((LEFT, TOP, LEFT + BADGE_W, TOP + BADGE), 28,
                         S_PURPLE, kind="icon", uid="ann:badge"))
@@ -8479,7 +8487,7 @@ def render_announcement_image(username: str = "") -> Path:
                      uid=f"ann:f{index}:note")
         row_y += row["height"]
 
-    # --- призыв: лавандовая плашка во всю ширину карточки ---
+    # --- призыв: светло-красная плашка во всю ширину карточки ---
     ops.append(_rect_op((LEFT, call_top, RIGHT, call_bottom), 28, S_PURPLE_L,
                         S_PURPLE_B, 1.0, kind="card", uid="ann:call"))
     ops += _icon_ops("megaphone", LEFT + 30, call_title_y + 2, 34, S_PURPLE,
@@ -8952,7 +8960,7 @@ def render_group_info_image(group: GroupInfo) -> Path:
 
     rect((52, 52, 1028, 1298), 42, S_CARD)
     text(104, 112, "ИНК · ГРУППА", 25, S_MUTED, True)
-    _paste_logo(image, 976 - _header_logo_width(64), 92, 64, S_INK)
+    _paste_logo(image, 976 - _header_logo_width(64), 92, 64, S_PURPLE)
     text(104, 175, group.name, 72, S_INK, True)
     text(104, 280, "Карточка группы", 32, S_MUTED)
     rect((104, 352, 976, 355), 1, S_BORDER)

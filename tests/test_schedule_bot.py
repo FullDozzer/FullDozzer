@@ -1336,13 +1336,13 @@ class TestPillowRendering(unittest.TestCase):
             self.assertEqual(bot._LAST_RENDER["problems"], [])
             self.assertGreater(bot._LAST_RENDER["elements"], 10)
 
-    # --- аудитория: лавандовая колонка, код комнаты крупно ---
+    # --- аудитория: светло-красная колонка, код комнаты крупно ---
     def test_room_is_rendered_as_a_green_panel(self):
         path = bot.render_schedule_image(self.four_pairs())
         plan = bot._LAST_RENDER["plan"]
         panels = [op for op in plan["ops"] if op.get("kind") == "panel"
                   and op.get("fill") == bot.S_ROOM_BG]
-        self.assertEqual(len(panels), 4, "нет лавандовых колонок аудиторий")
+        self.assertEqual(len(panels), 4, "нет светло-красных колонок аудиторий")
         # колонка одной ширины и одного правого края — её можно сканировать
         rights = {round(p["box"][2], 1) for p in panels}
         widths = {round(p["box"][2] - p["box"][0], 1) for p in panels}
@@ -1362,7 +1362,7 @@ class TestPillowRendering(unittest.TestCase):
                 any(p["box"][0] <= box[0] + 1 and p["box"][2] >= box[2] - 1
                     and p["box"][1] <= box[1] + 1 and p["box"][3] >= box[3] - 1
                     for p in panels),
-                "код аудитории нарисован вне лавандовой колонки",
+                "код аудитории нарисован вне светло-красной колонки",
             )
             self.assertEqual(op["weight"], "bold")
             self.assertEqual(op["fill"], bot.S_INK)
@@ -1385,7 +1385,7 @@ class TestPillowRendering(unittest.TestCase):
             self.assertTrue(any(
                 close(px[x, y], room_bg, 5)
                 for y in range(0, img.height, 3) for x in range(0, img.width, 3)
-            ), "лавандовая колонка аудитории не найдена")
+            ), "светло-красная колонка аудитории не найдена")
 
     def test_room_font_never_drops_below_floor_with_many_lessons(self):
         """Много занятий — компактнее всё, КРОМЕ аудитории и её часов."""
@@ -1744,7 +1744,7 @@ class TestCancelledLessonRendering(unittest.TestCase):
             self.assertTrue(any(
                 close(px[x, chip_y], self.ROOM_BG, 8)
                 for x in range(0, img.width, 3)
-            ), "аудитория отменённой пары не в лавандовой колонке")
+            ), "аудитория отменённой пары не в светло-красной колонке")
 
     def test_cancelled_card_without_room_says_so_quietly(self):
         bot.render_schedule_image(self.cancelled_schedule())
@@ -2086,10 +2086,10 @@ class TestScheduleCardDesign(unittest.TestCase):
         self.assertGreater(subject_op["size"], teacher_op["size"])
         self.assertGreaterEqual(room_op["size"], bot.ROOM_FONT_MIN)
         self.assertGreater(room_op["size"], teacher_op["size"])
-        # аудитория — в лавандовой колонке справа, код крупнее преподавателя
+        # аудитория — в светло-красной колонке справа, код крупнее преподавателя
         panels = [op for op in plan["ops"] if op.get("kind") == "panel"
                   and op.get("fill") == bot.S_ROOM_BG]
-        self.assertTrue(panels, "нет лавандовой колонки аудитории")
+        self.assertTrue(panels, "нет светло-красной колонки аудитории")
         self.assertGreaterEqual(room_op["size"], subject_op["size"])
         self.assertTrue(any(p["box"][0] <= room_op["bbox"][0] + 1
                             and p["box"][2] >= room_op["bbox"][2] - 1
@@ -2098,8 +2098,8 @@ class TestScheduleCardDesign(unittest.TestCase):
         self.assertGreater(room_op["bbox"][0], subject_op["bbox"][0],
                            "плашка аудитории должна быть справа от текста")
 
-    def test_background_is_lavender_with_soft_diagonals(self):
-        """Фон холста — светлая лаванда с едва заметными подложками."""
+    def test_background_is_cream_with_soft_diagonals(self):
+        """Фон холста — тёплый кремовый с едва заметными подложками."""
         path = bot.render_schedule_image(self.schedule_with_subgroups())
         plan = bot._LAST_RENDER["plan"]
         decor = [op for op in plan["ops"]
@@ -2108,7 +2108,7 @@ class TestScheduleCardDesign(unittest.TestCase):
         with Image.open(path) as img:
             px = img.convert("RGB").load()
             bg = hex_rgb(bot.S_BG)
-            self.assertTrue(close(px[2, 2], bg, 6), "фон холста не лавандовый")
+            self.assertTrue(close(px[2, 2], bg, 6), "фон холста не кремовый")
             self.assertTrue(close(px[img.width - 3, img.height - 3], bg, 6)
                             or close(px[img.width - 3, img.height - 3],
                                      hex_rgb(bot.S_BG_LIGHT), 6))
