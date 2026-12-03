@@ -2918,7 +2918,7 @@ class TestFooterSignatureRemoved(StudyDBTestCase):
     FOOTER_GRAY = (152, 161, 176)   # бывший COL_FOOTER («#98A1B0»)
     MUTED = hex_rgb(bot.S_MUTED)    # сноска в подвале
     BG = hex_rgb(bot.S_BG)          # фон картинки расписания
-    STATUS_BG = (243, 245, 250)     # COL_BG (картинка /status)
+    STATUS_BG = hex_rgb(bot.COL_BG)  # фон картинки /status
 
     def setUp(self):
         super().setUp()
@@ -3022,7 +3022,7 @@ class TestFooterSignatureRemoved(StudyDBTestCase):
                 self.footer_pixels(path), [],
                 "на картинке /status осталась подпись «ИНК · расписание»",
             )
-            note = self.note_rows(path, color=(100, 116, 139))
+            note = self.note_rows(path, color=hex_rgb(bot.COL_MUTED))
             self.assertTrue(note, "сноска про академический час исчезла")
             # Сночка — последний элемент: хвосты скошенных глифов могут
             # выступать не более чем на пару пикселей.
@@ -3422,8 +3422,8 @@ class TestStudyRecalc(StudyDBTestCase):
 class TestStatusImage(DBTestCase):
     """Картинка /status в дизайне расписания + текстовый fallback."""
 
-    ACCENT = (79, 70, 229)        # #4F46E5
-    GREEN_LIGHT = (229, 246, 237)  # #E5F6ED
+    ACCENT = hex_rgb(bot.COL_ACCENT)          # акцентная полоса шапки
+    GREEN_LIGHT = hex_rgb(bot.COL_GREEN_LIGHT)  # бейдж «РАБОТАЕТ»
 
     def setUp(self):
         super().setUp()

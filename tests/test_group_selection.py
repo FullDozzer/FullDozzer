@@ -13,6 +13,13 @@ from test_schedule_bot import DBTestCase, FakeBot, bot, make_schedule, run
 
 
 class RecordingMessage:
+    """Двойник сообщения: записывает ответы, правки и картинки.
+
+    Экраны меню приходят картинкой с подписью, поэтому подпись и кнопки
+    фото дублируются в ``answers`` — проверки текста и клавиатуры не
+    зависят от того, ушёл экран текстом или картинкой.
+    """
+
     def __init__(self, chat_id=10001, text="", user_id=None, chat_type="private",
                  full_name="Test User", username="testuser", title=""):
         uid = chat_id if user_id is None else user_id
@@ -26,15 +33,26 @@ class RecordingMessage:
         self.answers = []
         self.edits = []
         self.photos = []
+        self.media_edits = []
+        self.photo = None
 
     async def answer(self, text, reply_markup=None, **kwargs):
         self.answers.append((text, reply_markup))
 
     async def edit_text(self, text, reply_markup=None, **kwargs):
         self.edits.append((text, reply_markup))
+        self.photo = None
 
     async def answer_photo(self, photo, caption=None, reply_markup=None, **kwargs):
         self.photos.append((photo, caption, reply_markup))
+        self.answers.append((caption, reply_markup))
+        self.photo = [SimpleNamespace(file_id="test-photo")]
+
+    async def edit_media(self, media, reply_markup=None, **kwargs):
+        caption = getattr(media, "caption", "")
+        self.media_edits.append((media, reply_markup))
+        self.edits.append((caption, reply_markup))
+        self.photo = [SimpleNamespace(file_id="test-photo")]
 
 
 class RecordingCallback:

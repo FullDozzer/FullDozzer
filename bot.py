@@ -40,7 +40,7 @@ import sqlite3
 import threading
 from functools import lru_cache
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time, timedelta
 from pathlib import Path
@@ -52,6 +52,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+import menu_art
 import schedule_icons
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
@@ -144,7 +145,8 @@ RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "8"))
 RATE_LIMIT_WARNING_COOLDOWN = int(
     os.getenv("RATE_LIMIT_WARNING_COOLDOWN", "30")
 )
-SPAM_WARNING_TEXT = "⚠️ Слишком много запросов подряд.\nПожалуйста, немного подождите."
+SPAM_WARNING_TEXT = ("<b>Слишком много запросов подряд.</b>\n"
+                      "Пожалуйста, немного подождите.")
 
 # Период автоматической проверки (секунды). 5 минут = 300
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))
@@ -2397,6 +2399,91 @@ def init_db() -> None:
                 _meta_set(conn, "staff_groups_cache_version", "2")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_broadcasts_status ON broadcasts(status, id)")
 
+            # ==================================================
+            # ЧИТЫ: папки, материалы, подписки, черновики
+            # ==================================================
+            # Публично виден только статус approved. Всё, что приходит от
+            # пользователей, сначала получает статус pending и ждёт решения.
+            # Авторство в публичных карточках не показывается никогда, поэтому
+            # у материалов, добавленных через панель управления, created_by и
+            # author_name остаются пустыми.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS cheat_folders (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title            TEXT NOT NULL,
+                    normalized_title TEXT NOT NULL,
+                    kind             TEXT NOT NULL DEFAULT 'topic',
+                    staff_id         INTEGER,
+                    description      TEXT NOT NULL DEFAULT '',
+                    status           TEXT NOT NULL DEFAULT 'pending',
+                    created_by       INTEGER,
+                    author_name      TEXT NOT NULL DEFAULT '',
+                    created_at       TEXT NOT NULL,
+                    updated_at       TEXT NOT NULL,
+                    moderated_at     TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS cheats (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    folder_id      INTEGER,
+                    title          TEXT NOT NULL,
+                    keywords       TEXT NOT NULL DEFAULT '',
+                    content        TEXT NOT NULL DEFAULT '',
+                    media_type     TEXT NOT NULL DEFAULT '',
+                    media_file_id  TEXT NOT NULL DEFAULT '',
+                    search_index   TEXT NOT NULL DEFAULT '',
+                    status         TEXT NOT NULL DEFAULT 'pending',
+                    created_by     INTEGER,
+                    author_name    TEXT NOT NULL DEFAULT '',
+                    created_at     TEXT NOT NULL,
+                    updated_at     TEXT NOT NULL,
+                    moderated_at   TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS cheat_folder_subscribers (
+                    chat_id    INTEGER NOT NULL,
+                    folder_id  INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, folder_id)
+                )
+            """)
+            # Последний поисковый запрос чата: нужен, чтобы листать результаты
+            # кнопками (в callback_data запрос не помещается).
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS cheat_search_state (
+                    chat_id    INTEGER PRIMARY KEY,
+                    query      TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                )
+            """)
+            # Черновик заявки на папку: хранится, пока уточняется преподаватель.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS cheat_drafts (
+                    chat_id    INTEGER PRIMARY KEY,
+                    payload    TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cheats_status"
+                " ON cheats(status, id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cheats_folder"
+                " ON cheats(folder_id, status)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cheat_folders_status"
+                " ON cheat_folders(status, normalized_title)"
+            )
+            # Индекс поиска зависит от правил выделения основ. Если правила
+            # менялись, индекс пересобирается один раз при старте.
+            if _meta_get(conn, "cheat_search_index_version", "") != CHEAT_INDEX_VERSION:
+                _rebuild_cheat_search_index(conn)
+                _meta_set(conn, "cheat_search_index_version", CHEAT_INDEX_VERSION)
+
             # Разовая доставка анонса. Получатели фиксируются СНИМКОМ на
             # старте: кто был подписчиком до запуска — тот и получает, новые
             # пользователи в этот снимок не попадают. UNIQUE(announcement,
@@ -2636,6 +2723,800 @@ def load_teacher_subscribers(staff_id: int) -> list[int]:
             (staff_id,),
         ).fetchall()
     return [int(row["chat_id"]) for row in rows]
+
+
+# ============================================================
+# ЧИТЫ: СЛОЙ ДАННЫХ
+# ============================================================
+#
+# Чит — любая информация, облегчающая учёбу: конспект, шпаргалка, ответы,
+# полезная ссылка. Читы складываются в папки по преподавателю или теме;
+# на папку можно подписаться и получать новые читы.
+#
+# Статусы: pending -> approved | rejected, approved -> deleted.
+# Публично (список, поиск, папка) виден только approved.
+
+CHEAT_TITLE_MAX = 120
+CHEAT_CONTENT_MAX = 3500      # текстовый чит: запас под заголовок карточки
+CHEAT_CAPTION_MAX = 700       # подпись к фото/файлу (лимит Telegram — 1024)
+CHEAT_KEYWORDS_MAX = 240
+CHEAT_FOLDER_TITLE_MAX = 80
+CHEAT_FOLDER_DESC_MAX = 300
+CHEAT_PAGE_SIZE = 8
+CHEAT_SEARCH_LIMIT = 60
+CHEAT_KIND_TEACHER = "teacher"
+CHEAT_KIND_TOPIC = "topic"
+CHEAT_KINDS = (CHEAT_KIND_TEACHER, CHEAT_KIND_TOPIC)
+# Версия правил выделения основ слов: при изменении индекс пересобирается.
+CHEAT_INDEX_VERSION = "1"
+
+_CHEAT_STOPWORDS = frozenset("""
+а без бы был была были было быть в вам вас весь во вот все всего всех вы где да даже для до его
+ее ей ему если есть еще же за здесь и из или им их к как какая какой когда конечно кто ли либо мне
+может можно мы на над надо наконец нам нас не него нее ней нельзя нет ни нибудь никогда ним них
+ничего но ну о об однако он она они оно от очень по под пожалуйста при про раз разве с сам себе себя
+сказал со совсем так такой там те тем теперь то тогда того тоже только том тот три тут ты у уж уже
+хотя чего чем через что чтоб чтобы чуть эта эти это этого этой этом этот эту я
+""".split())
+
+_CHEAT_KEYWORDS_LINE_RE = re.compile(
+    r"^\s*(?:ключевые\s+слова|ключевые|теги|тэги|keywords)\s*:\s*(?P<value>.+?)\s*$",
+    re.IGNORECASE,
+)
+_CHEAT_HASHTAG_RE = re.compile(r"#([0-9a-zA-Zа-яА-ЯёЁ_\-]{2,30})")
+# Текстовая команда без слэша: «читы» — раздел, «читы <слова>» — поиск.
+_CHEATS_TEXT_RE = re.compile(r"^(?:читы|чит)(?:\s+(?P<query>.+))?$",
+                             re.IGNORECASE)
+
+
+@dataclass
+class CheatSubmission:
+    """Разобранное сообщение с читом: название, содержимое, ключевые слова."""
+
+    title: str = ""
+    content: str = ""
+    keywords: Optional[list] = None
+    error: str = ""
+
+
+def _cheat_stamp() -> str:
+    return now_local().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def normalize_cheat_text(value) -> str:
+    """Единая нормализация для поиска: регистр, «ё» и лишние пробелы.
+
+    SQLite LIKE для кириллицы регистрозависим, поэтому регистр снимается
+    заранее — и для запроса, и для индексируемого текста.
+    """
+    text = str(value or "").casefold().replace("ё", "е")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def cheat_stem(word: str) -> str:
+    """Усечённая основа слова: без морфологии, но падежные окончания схлопывает.
+
+    «билеты», «билет», «билетами» дают одну основу «биле»; «экзамен» и
+    «экзамена» — «экзам» и «экзаме», где первая является префиксом второй.
+    Короткие слова (до трёх букв) остаются целиком и сравниваются точно.
+    """
+    return word[: max(min(len(word), 4), len(word) - 2)]
+
+
+def _cheat_index_words(value) -> list:
+    return [word for word in re.findall(r"[a-zа-я0-9]+", normalize_cheat_text(value))
+            if len(word) >= 2 and word not in _CHEAT_STOPWORDS]
+
+
+def cheat_search_index(*values) -> str:
+    """Основы слов чита по порядку: название, ключевые слова, содержимое, папка.
+
+    Порядок важен для ранжирования: чем раньше слово встречается в карточке,
+    тем выше результат в поиске.
+    """
+    stems: list = []
+    seen: set = set()
+    for value in values:
+        for word in _cheat_index_words(value):
+            stem = cheat_stem(word)
+            if stem not in seen:
+                seen.add(stem)
+                stems.append(stem)
+    return " ".join(stems)
+
+
+def cheat_query_terms(query: str, limit: int = 6) -> list:
+    """Условия поиска по запросу: [(основа, [варианты], точное совпадение)].
+
+    Длинная основа ищется как префикс записи («билет» находит «билеты» и
+    «билетами») и допускает запись на 1–2 символа короче («экзамена»
+    находит «экзамен»). Короткие основы (до трёх букв) сравниваются только
+    целиком, чтобы «кот» не находил «который».
+    """
+    terms: list = []
+    seen: set = set()
+    for word in _cheat_index_words(query):
+        if word in seen:
+            continue
+        seen.add(word)
+        stem = cheat_stem(word)
+        if len(stem) <= 3:
+            terms.append((stem, [stem], True))
+        else:
+            variants = [stem]
+            for cut in (1, 2):
+                if len(stem) - cut >= 4:
+                    variants.append(stem[:-cut])
+            terms.append((stem, variants, False))
+        if len(terms) >= limit:
+            break
+    return terms
+
+
+def _cheat_terms_match(entries: set, terms: list) -> bool:
+    """Все условия запроса выполняются для набора основ."""
+    for stem, variants, exact in terms:
+        if exact:
+            if stem not in entries:
+                return False
+        elif not any(entry.startswith(variant)
+                     for entry in entries for variant in variants):
+            return False
+    return True
+
+
+def _cheat_words(*values) -> list:
+    words: list = []
+    for value in values:
+        words.extend(re.findall(r"[a-zа-я0-9]{3,}", normalize_cheat_text(value)))
+    return words
+
+
+def extract_cheat_keywords(title: str, content: str,
+                           explicit: Optional[list] = None,
+                           limit: int = 12) -> str:
+    """Ключевые слова: явные (теги, строка «Ключевые слова:») + частые слова.
+
+    Явные слова сохраняются как написаны. Из автоматических берётся самая
+    частая форма каждой основы, поэтому «производным» и «производных» не
+    занимают две строки подряд.
+    """
+    result: list = []
+    seen: set = set()
+    stems: set = set()
+
+    def add(word: str, *, explicit_word: bool = False) -> None:
+        key = normalize_cheat_text(word)
+        if not key or key in seen:
+            return
+        stem = cheat_stem(key)
+        if not explicit_word and stem in stems:
+            return
+        seen.add(key)
+        stems.add(stem)
+        result.append(str(word).strip())
+
+    for word in explicit or []:
+        add(word, explicit_word=True)
+
+    counts = Counter(
+        word for word in _cheat_words(title, content)
+        if word not in _CHEAT_STOPWORDS
+    )
+    best: dict = {}
+    for word, count in sorted(counts.items()):
+        stem = cheat_stem(word)
+        if stem not in best or count > best[stem][0]:
+            best[stem] = (count, word)
+    for _stem, (_count, word) in sorted(
+        best.items(), key=lambda item: (-item[1][0], item[0])
+    ):
+        if len(result) >= limit:
+            break
+        add(word)
+    return ", ".join(result)[:CHEAT_KEYWORDS_MAX]
+
+
+def _split_cheat_keywords(value: str) -> list:
+    return [part.strip() for part in re.split(r"[,;]", value or "") if part.strip()]
+
+
+def parse_cheat_submission(raw: str, *, has_media: bool = False,
+                           fallback_title: str = "") -> CheatSubmission:
+    """Разбирает сообщение: первая строка — название, остальные — содержимое.
+
+    Строка «Ключевые слова: …» и #теги вынимаются в ключевые слова.
+    """
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        if has_media and fallback_title.strip():
+            return CheatSubmission(title=fallback_title.strip()[:CHEAT_TITLE_MAX])
+        return CheatSubmission(
+            error="Отправьте название первой строкой, а содержимое — ниже."
+        )
+
+    lines = text.split("\n")
+    title = lines[0].strip()
+    explicit: list = []
+    kept: list = []
+    for line in lines[1:]:
+        match = _CHEAT_KEYWORDS_LINE_RE.match(line)
+        if match is not None and not explicit:
+            explicit.extend(_split_cheat_keywords(match.group("value")))
+            continue
+        kept.append(line)
+    content = "\n".join(kept).strip()
+    explicit.extend(_CHEAT_HASHTAG_RE.findall(text))
+
+    if not title:
+        return CheatSubmission(error="Название не должно быть пустым.")
+    if len(title) > CHEAT_TITLE_MAX:
+        return CheatSubmission(
+            error=f"Название длиннее {CHEAT_TITLE_MAX} символов — сократите его."
+        )
+    if not content and not has_media:
+        return CheatSubmission(
+            error="После названия добавьте содержимое чита — со второй строки."
+        )
+    return CheatSubmission(title=title, content=content, keywords=explicit)
+
+
+def parse_cheat_inline(raw: str) -> CheatSubmission:
+    """Однострочный формат «Название | содержимое» для быстрого добавления."""
+    title, separator, content = (raw or "").partition("|")
+    title, content = title.strip(), content.strip()
+    if not separator or not title or not content:
+        return CheatSubmission(error="Формат: /addcheat Название | содержимое")
+    if len(title) > CHEAT_TITLE_MAX:
+        return CheatSubmission(
+            error=f"Название длиннее {CHEAT_TITLE_MAX} символов — сократите его."
+        )
+    return CheatSubmission(
+        title=title, content=content,
+        keywords=_CHEAT_HASHTAG_RE.findall(content),
+    )
+
+
+def cheat_submission_error(submission: CheatSubmission, *,
+                           has_media: bool = False) -> str:
+    """Проверка длины содержимого: у подписи к файлу лимит меньше."""
+    limit = CHEAT_CAPTION_MAX if has_media else CHEAT_CONTENT_MAX
+    if len(submission.content) > limit:
+        return f"Содержимое длиннее {limit} символов — сократите его."
+    return ""
+
+
+def _escape_limited(value: str, limit: int) -> str:
+    """HTML-экранирование с ограничением длины результата.
+
+    Экранирование может увеличить строку в пять раз, поэтому при
+    переполнении тело аккуратно подрезается по границе лимита.
+    """
+    text = str(value or "")
+    if len(html.escape(text)) <= limit:
+        return html.escape(text)
+    if limit <= 1:
+        return ""
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(html.escape(text[:middle])) <= limit - 1:
+            low = middle
+        else:
+            high = middle - 1
+    return html.escape(text[:low]).rstrip() + "…"
+
+
+def cheat_card_text(cheat: dict, folder: Optional[dict] = None, *,
+                    max_length: int = 4000) -> str:
+    """Публичная карточка чита. Автор не показывается никогда."""
+    header = [f"<b>{html.escape(cheat.get('title') or '')}</b>"]
+    if folder:
+        header.append(
+            f"Папка: {html.escape(folder.get('title') or '')} · "
+            f"{_cheat_kind_label(folder)}"
+        )
+    if cheat.get("keywords"):
+        header.append(f"Ключевые слова: {html.escape(cheat['keywords'])}")
+    head = "\n".join(header)
+    body = (cheat.get("content") or "").strip()
+    if not body:
+        return head
+    budget = max(0, max_length - len(head) - 2)
+    return head + "\n\n" + _escape_limited(body, budget)
+
+
+def cheat_folder_text(folder: dict, cheats: int, subscribers: int) -> str:
+    """Описание папки: название, тип, описание и счётчики."""
+    lines = [f"<b>{html.escape(folder.get('title') or '')}</b>",
+             _cheat_kind_label(folder)]
+    description = (folder.get("description") or "").strip()
+    if description:
+        lines += ["", _escape_limited(description, CHEAT_FOLDER_DESC_MAX * 5)]
+    lines += ["", f"Читов: {cheats} · подписчиков: {subscribers}"]
+    return "\n".join(lines)
+
+
+def _cheat_kind_label(folder: dict) -> str:
+    return ("Преподаватель" if folder.get("kind") == CHEAT_KIND_TEACHER
+            else "Тема")
+
+
+def _cheat_search_blob(title: str, keywords: str, content: str,
+                       folder_title: str = "") -> str:
+    """Индекс чита для поиска: основы слов названия, ключей, тела и папки."""
+    return cheat_search_index(title, keywords, content, folder_title)
+
+
+def cheat_pagination(page, total: int, per_page: int = CHEAT_PAGE_SIZE) -> tuple:
+    """(страница, всего страниц, смещение) с защитой от выхода за границы."""
+    pages = max(1, (int(total) + per_page - 1) // per_page)
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 0
+    page = max(0, min(page, pages - 1))
+    return page, pages, page * per_page
+
+
+# --- папки -----------------------------------------------------------
+
+
+def create_cheat_folder(*, title: str, kind: str = CHEAT_KIND_TOPIC,
+                        description: str = "", staff_id: Optional[int] = None,
+                        status: str = "pending",
+                        created_by: Optional[int] = None,
+                        author_name: str = "") -> int:
+    stamp = _cheat_stamp()
+    with db_connect() as conn:
+        cursor = conn.execute("""
+            INSERT INTO cheat_folders
+                (title, normalized_title, kind, staff_id, description, status,
+                 created_by, author_name, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (title.strip(), normalize_cheat_text(title), kind,
+              int(staff_id) if staff_id else None, (description or "").strip(),
+              status, int(created_by) if created_by else None,
+              author_name or "", stamp, stamp))
+        return int(cursor.lastrowid)
+
+
+def get_cheat_folder(folder_id, statuses: Optional[tuple] = None) -> Optional[dict]:
+    try:
+        folder_id = int(folder_id)
+    except (TypeError, ValueError):
+        return None
+    if not folder_id:
+        return None
+    query = "SELECT * FROM cheat_folders WHERE id = ?"
+    params: list = [folder_id]
+    if statuses:
+        query += f" AND status IN ({','.join('?' * len(statuses))})"
+        params.extend(statuses)
+    with db_connect() as conn:
+        row = conn.execute(query, params).fetchone()
+    return dict(row) if row else None
+
+
+def cheat_folders_by_ids(folder_ids) -> dict:
+    ids = sorted({int(value) for value in folder_ids if value})
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    with db_connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM cheat_folders WHERE id IN ({marks})", ids
+        ).fetchall()
+    return {int(row["id"]): dict(row) for row in rows}
+
+
+def find_cheat_folder(title: str, staff_id: Optional[int] = None) -> Optional[dict]:
+    """Уже существующая папка с тем же преподавателем или названием.
+
+    Одобренная важнее ожидающей проверки: именно её увидит пользователь.
+    """
+    statuses = ("approved", "pending")
+    marks = ",".join("?" * len(statuses))
+    order = "ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, id LIMIT 1"
+    with db_connect() as conn:
+        if staff_id:
+            row = conn.execute(
+                f"SELECT * FROM cheat_folders WHERE staff_id = ?"
+                f" AND status IN ({marks}) {order}",
+                (int(staff_id), *statuses),
+            ).fetchone()
+            if row:
+                return dict(row)
+        row = conn.execute(
+            f"SELECT * FROM cheat_folders WHERE normalized_title = ?"
+            f" AND status IN ({marks}) {order}",
+            (normalize_cheat_text(title), *statuses),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_cheat_folders(page: int = 0, per_page: int = CHEAT_PAGE_SIZE, *,
+                       chat_id: Optional[int] = None,
+                       statuses: tuple = ("approved",)) -> tuple:
+    """Страница папок (по алфавиту) и их общее число.
+
+    ``chat_id`` ограничивает выдачу папками, на которые подписан чат.
+    """
+    marks = ",".join("?" * len(statuses))
+    join = ""
+    params: list = list(statuses)
+    if chat_id is not None:
+        join = (" JOIN cheat_folder_subscribers s"
+                " ON s.folder_id = cheat_folders.id AND s.chat_id = ?")
+        params.insert(0, int(chat_id))
+    with db_connect() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM cheat_folders{join}"
+            f" WHERE status IN ({marks})", params
+        ).fetchone()[0]
+        page, _pages, offset = cheat_pagination(page, total, per_page)
+        rows = conn.execute(
+            f"SELECT cheat_folders.* FROM cheat_folders{join}"
+            f" WHERE status IN ({marks})"
+            " ORDER BY cheat_folders.normalized_title, cheat_folders.id"
+            " LIMIT ? OFFSET ?",
+            (*params, per_page, offset),
+        ).fetchall()
+    return [dict(row) for row in rows], int(total)
+
+
+def update_cheat_folder_status(folder_id: int, status: str) -> None:
+    stamp = _cheat_stamp()
+    with db_connect() as conn:
+        conn.execute(
+            "UPDATE cheat_folders SET status = ?, updated_at = ?,"
+            " moderated_at = ? WHERE id = ?",
+            (status, stamp, stamp, int(folder_id)),
+        )
+
+
+def delete_cheat_folder(folder_id: int) -> None:
+    """Скрывает папку; её читы остаются в общем списке уже без папки."""
+    folder_id = int(folder_id)
+    stamp = _cheat_stamp()
+    with db_connect() as conn:
+        conn.execute(
+            "UPDATE cheat_folders SET status = 'deleted', updated_at = ?,"
+            " moderated_at = ? WHERE id = ?",
+            (stamp, stamp, folder_id),
+        )
+        rows = conn.execute(
+            "SELECT id, title, keywords, content FROM cheats WHERE folder_id = ?",
+            (folder_id,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "UPDATE cheats SET folder_id = NULL, search_index = ?,"
+                " updated_at = ? WHERE id = ?",
+                (_cheat_search_blob(row["title"], row["keywords"],
+                                    row["content"]), stamp, row["id"]),
+            )
+        conn.execute(
+            "DELETE FROM cheat_folder_subscribers WHERE folder_id = ?",
+            (folder_id,),
+        )
+
+
+def pending_cheat_folders(limit: int = 20) -> list:
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cheat_folders WHERE status = 'pending'"
+            " ORDER BY id LIMIT ?", (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+# --- читы ------------------------------------------------------------
+
+
+def create_cheat(*, title: str, content: str = "", keywords: str = "",
+                 folder_id: Optional[int] = None, media_type: str = "",
+                 media_file_id: str = "", status: str = "pending",
+                 created_by: Optional[int] = None,
+                 author_name: str = "") -> int:
+    folder = get_cheat_folder(folder_id) if folder_id else None
+    blob = _cheat_search_blob(
+        title, keywords, content, folder["title"] if folder else ""
+    )
+    stamp = _cheat_stamp()
+    with db_connect() as conn:
+        cursor = conn.execute("""
+            INSERT INTO cheats
+                (folder_id, title, keywords, content, media_type, media_file_id,
+                 search_index, status, created_by, author_name, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (int(folder_id) if folder else None, title.strip(), keywords,
+              content, media_type, media_file_id, blob, status,
+              int(created_by) if created_by else None, author_name or "",
+              stamp, stamp))
+        return int(cursor.lastrowid)
+
+
+def get_cheat(cheat_id) -> Optional[dict]:
+    try:
+        cheat_id = int(cheat_id)
+    except (TypeError, ValueError):
+        return None
+    with db_connect() as conn:
+        row = conn.execute("SELECT * FROM cheats WHERE id = ?", (cheat_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_cheats(page: int = 0, per_page: int = CHEAT_PAGE_SIZE, *,
+                folder_id: Optional[int] = None,
+                statuses: tuple = ("approved",)) -> tuple:
+    """Страница читов (новые сверху) и их общее число."""
+    marks = ",".join("?" * len(statuses))
+    params: list = list(statuses)
+    where = f"status IN ({marks})"
+    if folder_id is not None:
+        where += " AND folder_id = ?"
+        params.append(int(folder_id))
+    with db_connect() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM cheats WHERE {where}", params
+        ).fetchone()[0]
+        page, _pages, offset = cheat_pagination(page, total, per_page)
+        rows = conn.execute(
+            f"SELECT * FROM cheats WHERE {where}"
+            " ORDER BY id DESC LIMIT ? OFFSET ?",
+            (*params, per_page, offset),
+        ).fetchall()
+    return [dict(row) for row in rows], int(total)
+
+
+def search_cheats(query: str, limit: int = CHEAT_SEARCH_LIMIT) -> list:
+    """Поиск по ключевым словам: все слова запроса должны встречаться.
+
+    ``instr`` ищет подстроку буквально (без спецсимволов LIKE) по списку
+    основ слов. Чем раньше слово встречается в карточке (название -> ключевые
+    слова -> содержимое -> папка), тем выше результат.
+    """
+    terms = cheat_query_terms(query)
+    if not terms:
+        return []
+    clauses: list = []
+    params: list = []
+    for stem, variants, exact in terms:
+        if exact:
+            # Пробел с обеих сторон — запись совпадает только целиком.
+            clauses.append("instr(' ' || search_index || ' ', ?) > 0")
+            params.append(f" {stem} ")
+            continue
+        # Пробел только слева — запись начинается с варианта (префикс).
+        clauses.append("(" + " OR ".join(
+            "instr(' ' || search_index || ' ', ?) > 0" for _ in variants
+        ) + ")")
+        params.extend(f" {variant}" for variant in variants)
+    first = terms[0][0]
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cheats WHERE status = 'approved' AND "
+            + " AND ".join(clauses) +
+            " ORDER BY CASE WHEN instr(' ' || search_index || ' ', ?) > 0"
+            " THEN instr(search_index, ?) ELSE 1000000 END, id DESC LIMIT ?",
+            (*params, f" {first}", first, limit),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def search_cheat_folders(query: str, limit: int = 5) -> list:
+    """Папки, подходящие под запрос: по названию и описанию."""
+    terms = cheat_query_terms(query)
+    if not terms:
+        return []
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cheat_folders WHERE status = 'approved'"
+            " ORDER BY normalized_title, id"
+        ).fetchall()
+    found: list = []
+    for row in rows:
+        entries = set(cheat_search_index(row["title"], row["description"]).split())
+        if _cheat_terms_match(entries, terms):
+            found.append(dict(row))
+            if len(found) >= limit:
+                break
+    return found
+
+
+def update_cheat_status(cheat_id: int, status: str) -> None:
+    stamp = _cheat_stamp()
+    with db_connect() as conn:
+        conn.execute(
+            "UPDATE cheats SET status = ?, updated_at = ?, moderated_at = ?"
+            " WHERE id = ?",
+            (status, stamp, stamp, int(cheat_id)),
+        )
+
+
+def pending_cheats(limit: int = 20) -> list:
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cheats WHERE status = 'pending' ORDER BY id LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+# --- подписки --------------------------------------------------------
+
+
+def subscribe_cheat_folder(chat_id: int, folder_id: int, enabled: bool = True) -> None:
+    with db_connect() as conn:
+        if enabled:
+            conn.execute(
+                "INSERT OR REPLACE INTO cheat_folder_subscribers"
+                " VALUES (?, ?, ?)",
+                (int(chat_id), int(folder_id), _cheat_stamp()),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM cheat_folder_subscribers"
+                " WHERE chat_id = ? AND folder_id = ?",
+                (int(chat_id), int(folder_id)),
+            )
+
+
+def cheat_folder_subscription(chat_id, folder_id) -> bool:
+    try:
+        chat_id, folder_id = int(chat_id), int(folder_id)
+    except (TypeError, ValueError):
+        return False
+    with db_connect() as conn:
+        return conn.execute(
+            "SELECT 1 FROM cheat_folder_subscribers"
+            " WHERE chat_id = ? AND folder_id = ?",
+            (chat_id, folder_id),
+        ).fetchone() is not None
+
+
+def cheat_folder_subscribers(folder_id: int) -> list:
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT chat_id FROM cheat_folder_subscribers WHERE folder_id = ?"
+            " ORDER BY chat_id", (int(folder_id),),
+        ).fetchall()
+    return [int(row["chat_id"]) for row in rows]
+
+
+def cheat_folder_subscriber_count(folder_id: int) -> int:
+    with db_connect() as conn:
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM cheat_folder_subscribers WHERE folder_id = ?",
+            (int(folder_id),),
+        ).fetchone()[0])
+
+
+def subscribed_cheat_folders(chat_id) -> list:
+    """Папки, на которые подписан чат (только опубликованные)."""
+    try:
+        chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        return []
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT cheat_folders.* FROM cheat_folders"
+            " JOIN cheat_folder_subscribers s ON s.folder_id = cheat_folders.id"
+            " WHERE s.chat_id = ? AND cheat_folders.status = 'approved'"
+            " ORDER BY cheat_folders.normalized_title, cheat_folders.id",
+            (chat_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def cheat_folder_counts() -> dict:
+    """{id папки: число опубликованных читов}."""
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT folder_id, COUNT(*) AS total FROM cheats"
+            " WHERE status = 'approved' AND folder_id IS NOT NULL"
+            " GROUP BY folder_id"
+        ).fetchall()
+    return {int(row["folder_id"]): int(row["total"]) for row in rows}
+
+
+# --- состояние поиска и черновики ------------------------------------
+
+
+def save_cheat_search(chat_id: int, query: str) -> None:
+    with db_connect() as conn:
+        conn.execute(
+            "INSERT INTO cheat_search_state (chat_id, query, updated_at)"
+            " VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET"
+            " query = excluded.query, updated_at = excluded.updated_at",
+            (int(chat_id), (query or "").strip(), _cheat_stamp()),
+        )
+
+
+def load_cheat_search(chat_id) -> str:
+    try:
+        chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        return ""
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT query FROM cheat_search_state WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+    return row["query"] if row else ""
+
+
+def save_cheat_draft(chat_id: int, payload: dict) -> None:
+    with db_connect() as conn:
+        conn.execute(
+            "INSERT INTO cheat_drafts (chat_id, payload, updated_at)"
+            " VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET"
+            " payload = excluded.payload, updated_at = excluded.updated_at",
+            (int(chat_id), json.dumps(payload, ensure_ascii=False),
+             _cheat_stamp()),
+        )
+
+
+def load_cheat_draft(chat_id) -> dict:
+    try:
+        chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        return {}
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT payload FROM cheat_drafts WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+    if not row:
+        return {}
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def clear_cheat_draft(chat_id) -> None:
+    with db_connect() as conn:
+        conn.execute("DELETE FROM cheat_drafts WHERE chat_id = ?", (int(chat_id),))
+
+
+def _rebuild_cheat_search_index(conn: sqlite3.Connection) -> None:
+    """Пересчитывает индекс поиска у всех читов (папка входит в индекс)."""
+    folders = {
+        int(row["id"]): row["title"]
+        for row in conn.execute("SELECT id, title FROM cheat_folders")
+    }
+    rows = conn.execute(
+        "SELECT id, title, keywords, content, folder_id FROM cheats"
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            "UPDATE cheats SET search_index = ? WHERE id = ?",
+            (_cheat_search_blob(row["title"], row["keywords"], row["content"],
+                                folders.get(row["folder_id"], "")), row["id"]),
+        )
+
+
+def cheat_stats() -> dict:
+    """Сводка для главного экрана и панели управления."""
+    with db_connect() as conn:
+        def count(query: str) -> int:
+            return int(conn.execute(query).fetchone()[0])
+
+        return {
+            "cheats": count(
+                "SELECT COUNT(*) FROM cheats WHERE status = 'approved'"),
+            "folders": count(
+                "SELECT COUNT(*) FROM cheat_folders WHERE status = 'approved'"),
+            "pending_cheats": count(
+                "SELECT COUNT(*) FROM cheats WHERE status = 'pending'"),
+            "pending_folders": count(
+                "SELECT COUNT(*) FROM cheat_folders WHERE status = 'pending'"),
+            "subscriptions": count(
+                "SELECT COUNT(*) FROM cheat_folder_subscribers s"
+                " JOIN cheat_folders f ON f.id = s.folder_id"
+                " WHERE f.status = 'approved'"),
+        }
 
 
 def load_state() -> dict:
@@ -3420,9 +4301,8 @@ def top_teachers_text(rankings: list, group_name: str,
         lines.append("Пока нет завершённых занятий: топ появится после первых пар.")
         return "\n".join(lines)
     lines.append("")
-    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     for position, entry in enumerate(rankings, start=1):
-        prefix = medals.get(position, f"{position}.")
+        prefix = f"{position}."
         lines.append(
             f"{prefix} <b>{html.escape(entry.display_name)}</b> — "
             f"{_hours_text(entry.academic_hours)} · "
@@ -3819,20 +4699,23 @@ restore_group_catalog()
 # РЕНДЕР PNG
 # ============================================================
 
-# Палитра (историческая — картинка /status).
-COL_BG = "#F3F5FA"
+# Палитра аналитических картинок (/status, график нагрузки, топ).
+# Монохром: графит на светло-сером, без цветовых акцентов.
+COL_BG = "#F2F2F2"
 COL_WHITE = "#FFFFFF"
-COL_INK = "#14202F"
-COL_MUTED = "#64748B"
-COL_ACCENT = "#4F46E5"
-COL_ACCENT_LIGHT = "#ECECFB"
-COL_GREEN = "#0E9F5F"
-COL_GREEN_LIGHT = "#E5F6ED"
-COL_BORDER = "#E2E7F0"
-COL_WARN = "#B45309"
-COL_WARN_LIGHT = "#FEF3C7"
-COL_RED = "#B91C1C"
-COL_RED_LIGHT = "#FEE2E2"
+COL_INK = "#1D1D1D"
+COL_MUTED = "#6E6E6E"
+COL_ACCENT = "#1D1D1D"
+COL_ACCENT_LIGHT = "#E9E9E9"
+COL_GREEN = "#2B2B2B"
+COL_GREEN_LIGHT = "#ECECEC"
+COL_BORDER = "#E0E0E0"
+COL_WARN = "#5E5E5E"
+COL_WARN_LIGHT = "#EFEFEF"
+COL_RED = "#8C8C8C"
+COL_RED_LIGHT = "#F0F0F0"
+# Тень карточек аналитики (раньше была отдельной константой в коде).
+COL_SHADOW = "#E6E6E6"
 
 SUMMARY_MAX_LINES = 24
 SUMMARY_MAX_CHANGES = 20
@@ -4080,36 +4963,39 @@ def _change_summary_lines(changes: list) -> list:
 import math as _math
 
 # ------------------------------------------------------------
-# ПАЛИТРА: тёплый светлый холст, белые карточки, лавандовый акцент
+# ПАЛИТРА: монохром — светло-серый холст, белые карточки, графит
 # ------------------------------------------------------------
+# Цветовые акценты убраны: статусы различаются контрастом и формой
+# (плотная тёмная плашка «добавлено», светлая «изменено», средне-серая
+# «отменено»), а не оттенком.
 
-S_BG         = "#F7F5F8"   # тёплый почти-белый с лёгкой лавандой
-S_BG_LIGHT   = "#F9F8FB"   # диагональная подложка (светлее фона)
-S_BG_DEEP    = "#EFEAF4"   # диагональная подложка (чуть глубже)
+S_BG         = "#F2F2F2"   # холст: мягкий светло-серый
+S_BG_LIGHT   = "#F8F8F8"   # диагональная подложка (светлее фона)
+S_BG_DEEP    = "#E9E9E9"   # диагональная подложка (чуть глубже)
 S_CARD       = "#FFFFFF"   # карточка пары
-S_INK        = "#1A1A2E"   # основной текст — тёмный navy
-S_MUTED      = "#8B8AA0"   # второстепенный текст
-S_FAINT      = "#A6A4B8"   # самый тихий текст
-S_PURPLE     = "#6E5CE6"   # мягкий лавандовый акцент
-S_PURPLE_D   = "#5C4AD0"   # текст статусов
-S_PURPLE_L   = "#F1EFFB"   # светлая лаванда: круг номера, пилюли
-S_PURPLE_B   = "#E4E0F4"   # граница лавандовых плашек
-S_ROOM_BG    = "#F3F1FB"   # подложка колонки аудитории
-S_ROOM_LINE  = "#E6E2F4"   # тонкая граница колонки аудитории
-S_GREEN      = "#1C9A58"   # только статус «добавлено»
-S_GREEN_D    = "#17864C"
-S_GREEN_M    = "#5F9179"
-S_GREEN_L    = "#E8F6EE"
-S_GREEN_B    = "#D5EFE0"
-S_RED        = "#E15B70"   # тонкий акцент отмены
-S_RED_D      = "#D14E64"   # текст «Занятие отменено»
-S_RED_L      = "#FDECEF"
-S_RED_PILL   = "#FBE7EB"   # фон пилюли «Занятие отменено»
-S_RED_B      = "#F4D5DB"
-S_BORDER     = "#E8E6F0"   # граница карточки
-S_SHADOW     = "#C9C4DC"   # очень мягкая тень
-S_TRACK      = "#E8E6F3"   # дорожка шкалы прогресса
-S_DIVIDER    = "#E3E0EE"   # разделитель колонок подвала
+S_INK        = "#1D1D1D"   # основной текст — графит, как логотип
+S_MUTED      = "#6E6E6E"   # второстепенный текст
+S_FAINT      = "#A8A8A8"   # самый тихий текст
+S_PURPLE     = "#2B2B2B"   # акцент: плотный графит (круг номера, шкала)
+S_PURPLE_D   = "#1D1D1D"   # текст статусов
+S_PURPLE_L   = "#F0F0F0"   # светлая плашка: круг номера, пилюли
+S_PURPLE_B   = "#DADADA"   # граница светлых плашек
+S_ROOM_BG    = "#E9E9E9"   # подложка колонки аудитории
+S_ROOM_LINE  = "#DEDEDE"   # тонкая граница колонки аудитории
+S_GREEN      = "#2B2B2B"   # статус «добавлено»: плотная тёмная плашка
+S_GREEN_D    = "#1D1D1D"
+S_GREEN_M    = "#7A7A7A"
+S_GREEN_L    = "#ECECEC"
+S_GREEN_B    = "#D4D4D4"
+S_RED        = "#9A9A9A"   # акцент отмены: средний серый
+S_RED_D      = "#4F4F4F"   # текст «Занятие отменено»
+S_RED_L      = "#F0F0F0"
+S_RED_PILL   = "#E4E4E4"   # фон пилюли «Занятие отменено»
+S_RED_B      = "#C8C8C8"
+S_BORDER     = "#E0E0E0"   # граница карточки
+S_SHADOW     = "#BEBEBE"   # очень мягкая тень
+S_TRACK      = "#E4E4E4"   # дорожка шкалы прогресса
+S_DIVIDER    = "#DCDCDC"   # разделитель колонок подвала
 
 # ------------------------------------------------------------
 # ХОЛСТ
@@ -4650,6 +5536,22 @@ def _icon_ops(name: str, x: float, y: float, s: float, color: str, *,
     }]
 
 
+def _logo_ops(box, color: str, *, uid: str, owner=None, kind="icon") -> list:
+    """Логотип, вписанный в прямоугольник ``box`` (по высоте, по центру)."""
+    x0, y0, x1, y1 = (float(v) for v in box)
+    height = max(1.0, y1 - y0)
+    width = height * menu_art.logo_aspect()
+    if width > (x1 - x0):
+        width = max(1.0, x1 - x0)
+        height = width / menu_art.logo_aspect()
+    x = x0 + ((x1 - x0) - width) / 2
+    y = y0 + ((y1 - y0) - height) / 2
+    return [{
+        "op": "logo", "box": (x, y, x + width, y + height),
+        "color": color, "kind": kind, "id": uid, "owner": owner,
+    }]
+
+
 def _decor_ops(W: int, H: int) -> list:
     """Едва заметные диагональные подложки фона (как в референсе)."""
     shapes = [
@@ -4679,7 +5581,7 @@ def _pill_ops(m: dict, x: float, y: float, text: str, *, role: str,
     """
     pen = _pen(m[role], weight or _ROLE_WEIGHT.get(role, "regular"))
     pad_x, pad_y = m["pill_pad_x"], m["pill_pad_y"]
-    if icon not in _KNOWN_ICONS:            # «✗» и эмодзи не рисуем
+    if icon not in _KNOWN_ICONS:            # значки и эмодзи не рисуем
         icon = None
     icon_size = m["icon"] * 0.84 if icon else 0.0
     gap = m["gap_icon"] if icon else 0.0
@@ -4708,7 +5610,7 @@ def _pill_ops(m: dict, x: float, y: float, text: str, *, role: str,
 
 def _meta_slot_ops(m: dict, right_x: float, y_center: float, label: str,
                    icon, *, uid: str, owner=None) -> tuple:
-    """Тихая пометка справа в строке времени: «⏱ перемена 15 мин».
+    """Тихая пометка справа в строке времени: «перемена 15 мин».
 
     Возвращает (ops, ширина). Без иконки — просто приглушённый текст.
     """
@@ -4735,7 +5637,7 @@ def _meta_slot_ops(m: dict, right_x: float, y_center: float, label: str,
 
 def _group_row_ops(m: dict, x: float, y: float, w: float, groups: str, *,
                    uid: str, owner=None) -> tuple:
-    """Плашка «🎓 гр. СТ-26» для расписания преподавателя."""
+    """Плашка «гр. СТ-26» для расписания преподавателя."""
     raw = clean_text(groups)
     if not raw or raw in ("—", "-"):
         return [], 0.0
@@ -4824,7 +5726,7 @@ def _group_row_ops(m: dict, x: float, y: float, w: float, groups: str, *,
 def _person_row_ops(m: dict, x: float, y: float, w: float, text: str, *,
                     uid: str, owner=None, fill=S_MUTED,
                     min_size=None) -> tuple:
-    """Строка «👤 преподаватель»: иконка + приглушённый текст."""
+    """Строка «преподаватель»: иконка + приглушённый текст."""
     pen = _pen(m["teacher"], _ROLE_WEIGHT["teacher"])
     icon_size = m["icon"] * 0.92
     gap = m["gap_icon"]
@@ -5365,6 +6267,9 @@ def layout_header(m: dict, schedule, ctx: dict, title: Optional[str],
     y = float(SAFE_AREA)
     right_edge = float(W - SAFE_AREA)
     icon_size = float(max(40, int(round(48 * m["scale"]))))
+    # Плашка логотипа шире иконки: логотип горизонтальный (≈1.5 : 1).
+    badge_h = icon_size * 1.25
+    badge_w = round(badge_h * 1.72)
 
     # --- правая колонка: счётчик занятий, шкала прогресса, «Изучено»
     lesson_count = count_lessons(schedule.lessons)
@@ -5386,17 +6291,16 @@ def layout_header(m: dict, schedule, ctx: dict, title: Optional[str],
     right_w = max(pill_w, progress_w, bar_w)
     right_x = right_edge - right_w
 
-    text_x = x + icon_size + m["gap_badge"]
+    text_x = x + badge_w + m["gap_badge"]
     left_w = max(200.0, right_x - 30 - text_x)
 
-    # --- иконка календаря (Lucide) на лавандовом скруглении
-    ops.append(_rect_op((x, y, x + icon_size, y + icon_size),
-                        icon_size * 0.28, fill=S_PURPLE, kind="icon",
+    # --- логотип на графитовой плашке (вместо иконки календаря)
+    ops.append(_rect_op((x, y, x + badge_w, y + badge_h),
+                        badge_h * 0.28, fill=S_PURPLE, kind="icon",
                         uid="header:icon:bg", owner="header"))
-    glyph = icon_size * 0.52
-    ops += _icon_ops("calendar", x + (icon_size - glyph) / 2,
-                     y + (icon_size - glyph) / 2, glyph, "#FFFFFF",
-                     uid="header:icon", owner="header")
+    pad = badge_h * 0.15
+    ops += _logo_ops((x + pad, y + pad, x + badge_w - pad, y + badge_h - pad),
+                     "#FFFFFF", uid="header:logo", owner="header")
 
     # --- метка, название группы/ФИО, дата
     label_pen = _pen(m["header_label"], "semibold")
@@ -5493,7 +6397,8 @@ def layout_header(m: dict, schedule, ctx: dict, title: Optional[str],
                             uid="header:progress", owner="header"))
         right_bottom = prog_y + prog_pen.line_h()
 
-    return ops, max(label_bottom, date_bottom, right_bottom) + m["gap_header"]
+    return ops, (max(label_bottom, date_bottom, right_bottom, y + badge_h)
+                  + m["gap_header"])
 
 
 def _split_note(raw: str) -> tuple:
@@ -5772,7 +6677,9 @@ def build_specs(schedule, changes: list, ctx: dict) -> list:
         if "removed" in kinds:
             tag, tag_fill, tag_bg = "ОТМЕНА", S_RED_D, S_RED_L
         elif "added" in kinds:
-            tag, tag_fill, tag_bg = "ДОБАВЛЕНО", S_GREEN_D, S_GREEN_L
+            # «добавлено» — единственный статус с плотной тёмной плашкой:
+            # в монохроме его отличает именно контраст, а не оттенок.
+            tag, tag_fill, tag_bg = "ДОБАВЛЕНО", S_CARD, S_GREEN
         elif "changed" in kinds:
             tag, tag_fill, tag_bg = "ИЗМЕНЕНО", S_PURPLE_D, S_PURPLE_L
         spec["tag"], spec["tag_fill"], spec["tag_bg"] = tag, tag_fill, tag_bg
@@ -6044,6 +6951,17 @@ def _draw_svg_icon(canvas: SupersampleCanvas, op: dict) -> None:
     )
 
 
+def _draw_logo(canvas: SupersampleCanvas, op: dict) -> None:
+    """Вклеить логотип. Размер — в пикселях суперсэмпла, чтобы край был резким."""
+    x0, y0, x1, y1 = op["box"]
+    ss = canvas.ss
+    height = max(1, int(round((y1 - y0) * ss)))
+    glyph = menu_art.logo_image(height, op["color"])
+    canvas.image.paste(
+        glyph, (int(round(x0 * ss)), int(round(y0 * ss))), glyph,
+    )
+
+
 def draw_ops(canvas: SupersampleCanvas, ops: list) -> None:
     """Единственное место, которое что-то рисует: только исполняет ops."""
     draw = canvas.draw
@@ -6088,6 +7006,8 @@ def draw_ops(canvas: SupersampleCanvas, ops: list) -> None:
                     draw.text((ox * ss, oy * ss), line, font=font, fill=fill)
         elif kind == "icon":
             _draw_svg_icon(canvas, op)
+        elif kind == "logo":
+            _draw_logo(canvas, op)
         elif kind == "poly":
             draw.polygon([(px * ss, py * ss) for px, py in op["points"]],
                          fill=op["fill"])
@@ -6675,6 +7595,17 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
     return many
 
 
+def _paste_logo(image: Image.Image, x: float, y: float, height: int,
+                color: str = COL_INK) -> None:
+    """Логотип в PIL-рендерах аналитики (шапка картинки)."""
+    logo = menu_art.logo_image(int(height), color)
+    image.paste(logo, (int(round(x)), int(round(y))), logo)
+
+
+def _header_logo_width(height: int) -> int:
+    return int(round(height * menu_art.logo_aspect()))
+
+
 def render_status_image(chat_id: int) -> Path:
     """PNG «Состояние бота» в дизайне картинки расписания.
 
@@ -6861,6 +7792,9 @@ def render_status_image(chat_id: int) -> Path:
         draw.rectangle((0, 0, 14, HEADER_H), fill=COL_ACCENT)
         draw.text((MARGIN + 20, 40), "СОСТОЯНИЕ БОТА",
                   font=font_label, fill=COL_ACCENT)
+        logo_h = 64
+        logo_x = W - MARGIN - _header_logo_width(logo_h)
+        _paste_logo(image, logo_x, 40, logo_h)
 
         big_title = group.name if group is not None else "Группа не выбрана"
         big_font = font_group
@@ -6868,7 +7802,7 @@ def render_status_image(chat_id: int) -> Path:
         chip_pad_x = 26
         chip_w = font_label.getlength(chip_text) + chip_pad_x * 2
         chip_h = 54
-        chip_x = W - MARGIN - chip_w
+        chip_x = logo_x - 28 - chip_w
         title_max_w = (chip_x - 24) - (MARGIN + 20)
         if big_font.getlength(big_title) > title_max_w:
             for size in (64, 56, 48, 44, 40, 36, 32, 28, 24):
@@ -6904,7 +7838,7 @@ def render_status_image(chat_id: int) -> Path:
             draw.rounded_rectangle(
                 (x1 + 6, y + 8, x2 + 6, y + height + 8),
                 radius=30,
-                fill="#E6EAF3",
+                fill=COL_SHADOW,
             )
             draw.rounded_rectangle(
                 (x1, y, x2, y + height),
@@ -7039,9 +7973,12 @@ def render_workload_chart(
     draw.rectangle((0, 0, 14, HEADER_H), fill=COL_ACCENT)
     draw.text((MARGIN + 20, 44), "ГРАФИК НАГРУЗКИ", font=font_label,
               fill=COL_ACCENT)
+    logo_h = 72
+    logo_x = W - MARGIN - _header_logo_width(logo_h)
+    _paste_logo(image, logo_x, 44, logo_h)
     title = group_name or "Группа не выбрана"
     title_font = font_title
-    max_title = W - 2 * MARGIN - 40
+    max_title = W - 2 * MARGIN - 40 - (W - MARGIN - logo_x) - 24
     if title_font.getlength(title) > max_title:
         for size in (46, 42, 38, 34, 30, 26, 22):
             candidate = get_font(size, bold=True)
@@ -7061,7 +7998,7 @@ def render_workload_chart(
     stats_y = HEADER_H + 8
     draw.rounded_rectangle(
         (card_x0 + 6, stats_y + 10, card_x1 + 6, stats_y + STATS_H + 10),
-        radius=28, fill="#E6EAF3",
+        radius=28, fill=COL_SHADOW,
     )
     draw.rounded_rectangle(
         (card_x0, stats_y, card_x1, stats_y + STATS_H),
@@ -7105,7 +8042,7 @@ def render_workload_chart(
     for step in range(rows + 1):
         value = axis_top * step / rows
         y = bars_bottom - (bars_bottom - bars_top) * step / rows
-        draw.line((left, y, right, y), fill="#E8E6F0", width=1)
+        draw.line((left, y, right, y), fill=COL_BORDER, width=1)
         label = _fmt_axis_hours(value)
         label_w = draw.textlength(label, font=font_axis)
         draw.text((left - 16 - label_w, y - _text_h(font_axis) / 2),
@@ -7248,9 +8185,12 @@ def render_top_teachers_image(
     draw.rectangle((0, 0, 14, HEADER_H), fill=COL_ACCENT)
     draw.text((MARGIN + 20, 44), "ТОП ПРЕПОДАВАТЕЛЕЙ",
               font=font_label, fill=COL_ACCENT)
+    logo_h = 72
+    logo_x = W - MARGIN - _header_logo_width(logo_h)
+    _paste_logo(image, logo_x, 44, logo_h)
     title = group_name or "Группа не выбрана"
     title_font = font_title
-    max_title = W - 2 * MARGIN - 40
+    max_title = W - 2 * MARGIN - 40 - (W - MARGIN - logo_x) - 24
     if title_font.getlength(title) > max_title:
         for size in (46, 42, 38, 34, 30, 26, 22):
             candidate = get_font(size, bold=True)
@@ -7287,7 +8227,7 @@ def render_top_teachers_image(
             draw.rounded_rectangle(
                 (row_box[0] + 5, row_box[1] + 8, row_box[2] + 5,
                  row_box[3] + 8),
-                radius=24, fill="#E6EAF3",
+                radius=24, fill=COL_SHADOW,
             )
             draw.rounded_rectangle(
                 row_box, radius=24, fill=COL_WHITE,
@@ -7468,7 +8408,8 @@ def render_announcement_image(username: str = "") -> Path:
 
     # --- вертикальный поток ---
     ICON_BOX = 52
-    BADGE = 92
+    BADGE = 92                               # высота плашки логотипа
+    BADGE_W = round(BADGE * 1.72)            # ширина: логотип горизонтальный
     TOP = M + INNER
     y = TOP + BADGE + 26
     title_y = y
@@ -7501,15 +8442,15 @@ def render_announcement_image(username: str = "") -> Path:
     ops.append(_rect_op((CARD_X0, M, CARD_X1, H - M), 44, S_CARD, S_BORDER,
                         1.0, kind="card", uid="ann:card"))
 
-    # --- шапка: ракета в лавандовой плашке + кикер ---
-    ops.append(_rect_op((LEFT, TOP, LEFT + BADGE, TOP + BADGE), 28,
-                        S_PURPLE_L, S_PURPLE_B, 1.0, kind="icon",
-                        uid="ann:badge"))
-    ops += _icon_ops("rocket", LEFT + (BADGE - 56) / 2,
-                     TOP + (BADGE - 56) / 2, 56, S_PURPLE,
-                     uid="ann:badge:icon")
+    # --- шапка: логотип на графитовой плашке + кикер ---
+    badge_pad = BADGE * 0.2
+    ops.append(_rect_op((LEFT, TOP, LEFT + BADGE_W, TOP + BADGE), 28,
+                        S_PURPLE, kind="icon", uid="ann:badge"))
+    ops += _logo_ops((LEFT + badge_pad, TOP + badge_pad,
+                      LEFT + BADGE_W - badge_pad, TOP + BADGE - badge_pad),
+                     "#FFFFFF", uid="ann:badge:logo")
     kicker_y = TOP + (BADGE - pen_kicker.line_h()) / 2
-    ops.append(_text_op(pen_kicker, (LEFT + BADGE + 26, kicker_y,
+    ops.append(_text_op(pen_kicker, (LEFT + BADGE_W + 26, kicker_y,
                                      RIGHT, kicker_y + pen_kicker.line_h()),
                         f"ИНК · {ANNOUNCE_KICKER}", S_PURPLE, spacing=1.6,
                         uid="ann:kicker"))
@@ -7851,6 +8792,7 @@ def main_keyboard(is_subscribed: bool, has_group: bool = True) -> InlineKeyboard
          InlineKeyboardButton(text="Преподаватели", callback_data="teacher")],
         [InlineKeyboardButton(text="Топ преподавателей", callback_data="top"),
          InlineKeyboardButton(text="График нагрузки", callback_data="graph")],
+        [InlineKeyboardButton(text="Читы", callback_data="cheats")],
         [InlineKeyboardButton(
             text="Уведомления: вкл." if is_subscribed else "Уведомления: выкл.",
             callback_data="notifications")],
@@ -7893,7 +8835,8 @@ def group_course_keyboard(include_menu: bool = True) -> InlineKeyboardMarkup:
             )
             for course in chunk
         ])
-    footer = [InlineKeyboardButton(text="Преподаватели", callback_data="teacher")]
+    footer = [InlineKeyboardButton(text="Преподаватели", callback_data="teacher"),
+              InlineKeyboardButton(text="Читы", callback_data="cheats")]
     if include_menu:
         footer.append(InlineKeyboardButton(text="Главное меню", callback_data="menu"))
     rows.append(footer)
@@ -8009,6 +8952,7 @@ def render_group_info_image(group: GroupInfo) -> Path:
 
     rect((52, 52, 1028, 1298), 42, S_CARD)
     text(104, 112, "ИНК · ГРУППА", 25, S_MUTED, True)
+    _paste_logo(image, 976 - _header_logo_width(64), 92, 64, S_INK)
     text(104, 175, group.name, 72, S_INK, True)
     text(104, 280, "Карточка группы", 32, S_MUTED)
     rect((104, 352, 976, 355), 1, S_BORDER)
@@ -8105,6 +9049,57 @@ async def _send_text(destination, text: str, reply_markup=None) -> bool:
         return False
 
 
+# Экраны с картинкой: сцена из assets/menu + подпись на плашке.
+MENU_TITLES = {
+    "menu": "Меню",
+    "groups": "Группы",
+    "teachers": "Преподаватели",
+    "cheats": "Читы",
+    "notifications": "Уведомления",
+    "help": "Помощь",
+    "broadcast": "Рассылка",
+}
+# Лимит подписи к фото в Telegram — 1024 символа; берём с запасом.
+CAPTION_MAX = 1000
+
+
+def menu_card_path(scene: str, title: str = "") -> Path:
+    """JPEG-карточка меню: сцена + плашка с логотипом и названием раздела."""
+    stat = (menu_art.MENU_DIR / menu_art.SCENES[scene]).stat()
+    digest = hashlib.sha256(
+        f"{scene}|{title}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
+    ).hexdigest()[:12]
+    path = IMAGE_DIR / "menu" / f"{scene}_{digest}.jpg"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(menu_art.menu_card_bytes(scene, title))
+    return path
+
+
+async def _send_menu(destination, scene: str, text: str,
+                     reply_markup=None) -> bool:
+    """Экран меню с картинкой: сцена + подпись + кнопки.
+
+    Если подпись длиннее лимита Telegram или картинку не удалось
+    отправить, экран уходит обычным текстом — лучше без картинки, чем
+    обрезанный или потерянный экран.
+    """
+    if len(text) <= CAPTION_MAX:
+        try:
+            photo = menu_card_path(scene, MENU_TITLES.get(scene, ""))
+        except Exception:
+            logger.exception("Не удалось собрать карточку меню «%s»", scene)
+        else:
+            try:
+                if await deliver(destination, photo=photo, caption=text,
+                                 reply_markup=reply_markup,
+                                 edit=_deliver_edits(destination)):
+                    return True
+            except Exception:
+                logger.exception("Ошибка отправки меню «%s»", scene)
+    return await _send_text(destination, text, reply_markup)
+
+
 def _destination_chat_id(destination) -> Optional[int]:
     chat = getattr(destination, "chat", None)
     if chat is not None and getattr(chat, "id", None) is not None:
@@ -8130,8 +9125,7 @@ async def _prompt_group_selection(
     prefix: str = "Сначала выберите группу.",
 ) -> None:
     text = f"<b>{html.escape(prefix)}</b>\n\n<b>Шаг 1 из 3 · Выберите курс:</b>"
-    await deliver(destination, text=text, reply_markup=group_course_keyboard(),
-                  edit=_deliver_edits(destination))
+    await _send_menu(destination, "groups", text, group_course_keyboard())
 
 
 async def _schedule_for_destination(destination, day: date, group_id: int) -> Schedule:
@@ -8441,7 +9435,7 @@ async def _handle_staff_request(destination, request: ScheduleTextRequest) -> No
     if len(matches) > 1:
         await _send_text(
             destination,
-            "👨‍🏫 <b>Выберите преподавателя:</b>",
+            "<b>Выберите преподавателя:</b>",
             staff_choice_keyboard(matches, target_day),
         )
         return
@@ -8616,6 +9610,29 @@ def remember_bot_message(chat_id: Optional[int], message_id: Optional[int],
     history.append((int(message_id), kind, time.time()))
 
 
+# file_id уже загруженных картинок: повторная отправка того же файла
+# (переключение меню) не пересылает байты, а ссылается на Telegram.
+_PHOTO_FILE_IDS: dict = {}
+
+
+def _photo_media(photo: Path):
+    """Медиа для отправки: file_id из кэша или сам файл."""
+    file_id = _PHOTO_FILE_IDS.get(str(photo))
+    return file_id if file_id else FSInputFile(photo)
+
+
+def _remember_photo_file_id(photo: Optional[Path], message) -> None:
+    """Запомнить file_id картинки из ответа Telegram (если он там есть)."""
+    if photo is None or message is None:
+        return
+    sizes = getattr(message, "photo", None)
+    if not sizes:
+        return
+    file_id = getattr(sizes[-1], "file_id", None)
+    if file_id:
+        _PHOTO_FILE_IDS[str(photo)] = file_id
+
+
 async def _edit_message(bot, chat_id: Optional[int], message_id: Optional[int],
                         *, kind: str, text: Optional[str],
                         photo: Optional[Path], caption: str,
@@ -8625,13 +9642,15 @@ async def _edit_message(bot, chat_id: Optional[int], message_id: Optional[int],
         return False
     try:
         if kind == "photo":
-            await bot.edit_message_media(
+            media = InputMediaPhoto(media=_photo_media(photo),
+                                    caption=caption or "")
+            edited = await bot.edit_message_media(
                 chat_id=chat_id,
                 message_id=int(message_id),
-                media=InputMediaPhoto(media=FSInputFile(photo),
-                                      caption=caption or ""),
+                media=media,
                 reply_markup=reply_markup,
             )
+            _remember_photo_file_id(photo, edited)
         else:
             await bot.edit_message_text(
                 chat_id=chat_id,
@@ -8662,9 +9681,10 @@ async def _send_answer(destination, *, text: Optional[str],
         target = _answer_target(destination)
         if photo is not None:
             sent = await target.answer_photo(
-                FSInputFile(photo), caption=caption or "",
+                _photo_media(photo), caption=caption or "",
                 reply_markup=reply_markup,
             )
+            _remember_photo_file_id(photo, sent)
         else:
             sent = await target.answer(text or "", reply_markup=reply_markup)
     except Exception:
@@ -8745,24 +9765,51 @@ async def _edit_or_answer(
     callback: CallbackQuery,
     text: str,
     reply_markup: InlineKeyboardMarkup,
+    scene: Optional[str] = None,
 ) -> None:
     """Экран выбора группы: шаг меняет тот же экран, а не плодит новые.
 
     Правка идёт «мимо» deliver, поэтому сообщение нужно запомнить: иначе
     следующий ответ бота не узнает о нём и оставит висеть в чате.
+    ``scene`` — картинка шага; без неё шаг остаётся текстовым.
     """
     msg = callback.message
-    if getattr(msg, "text", None) and hasattr(msg, "edit_text"):
+    chat_id = _destination_chat_id(callback)
+    message_id = getattr(msg, "message_id", None)
+    if scene is None:
+        if getattr(msg, "text", None) and hasattr(msg, "edit_text"):
+            try:
+                await msg.edit_text(text, reply_markup=reply_markup)
+            except Exception:
+                logger.debug("Не удалось переключить шаг выбора группы",
+                             exc_info=True)
+            else:
+                remember_bot_message(chat_id, message_id, "text")
+                return
+        await _edit_or_send_text(callback, text, reply_markup)
+        return
+
+    try:
+        photo = menu_card_path(scene, MENU_TITLES.get(scene, ""))
+    except Exception:
+        logger.exception("Не удалось собрать карточку меню «%s»", scene)
+        await _edit_or_send_text(callback, text, reply_markup)
+        return
+    if getattr(msg, "photo", None) and hasattr(msg, "edit_media"):
         try:
-            await msg.edit_text(text, reply_markup=reply_markup)
+            edited = await msg.edit_media(
+                InputMediaPhoto(media=_photo_media(photo), caption=text),
+                reply_markup=reply_markup,
+            )
         except Exception:
             logger.debug("Не удалось переключить шаг выбора группы",
                          exc_info=True)
         else:
-            remember_bot_message(_destination_chat_id(callback),
-                                 getattr(msg, "message_id", None), "text")
+            _remember_photo_file_id(photo, edited)
+            remember_bot_message(chat_id, message_id, "photo")
             return
-    await _edit_or_send_text(callback, text, reply_markup)
+    await deliver(callback, photo=photo, caption=text,
+                  reply_markup=reply_markup, edit=True)
 
 
 # ============================================================
@@ -8867,8 +9914,8 @@ async def cmd_start(message: Message):
             if selected_group_id is None
             else ""
         )
-        await _send_text(
-            message,
+        await _send_menu(
+            message, "help",
             (
                 f"{premium_title(BOT_NAME)}\n\n"
                 f"{hint}"
@@ -8876,10 +9923,13 @@ async def cmd_start(message: Message):
                 "«Выбрать группу» — пошаговый выбор: курс → специальность → группа.\n"
                 "«Преподаватели» — поиск по фамилии и отдельные уведомления.\n\n"
                 "«Топ преподавателей» и «График нагрузки» — аналитика группы.\n\n"
+                "«Читы» — материалы, облегчающие учёбу: поиск по ключевым "
+                "словам, папки по преподавателям и темам, подписки на новые "
+                "читы.\n\n"
                 "Команды: /today, /schedule, /date, /groups, /teacher, "
-                "/top, /graph, /subscribe, /status.\n"
+                "/top, /graph, /cheats, /subscribe, /status.\n"
                 "Без слэша: «расписание на завтра», «топ», "
-                "«график за 3 месяца»."
+                "«график за 3 месяца», «читы математика»."
             ),
             main_keyboard(
                 _is_subscribed(chat_id), has_group=selected_group_id is not None
@@ -8888,8 +9938,8 @@ async def cmd_start(message: Message):
         return
 
     if selected_group_id is None:
-        await _send_text(
-            message,
+        await _send_menu(
+            message, "groups",
             (
                 f"{premium_title(BOT_NAME)}\n\n"
                 "Добро пожаловать! Для начала выберите вашу группу.\n\n"
@@ -8900,8 +9950,8 @@ async def cmd_start(message: Message):
         return
 
     group = get_group(selected_group_id)
-    await _send_text(
-        message,
+    await _send_menu(
+        message, "menu",
         (
             f"{premium_title(BOT_NAME)}\n\n"
             f"Группа: <b>{html.escape(group.name)}</b>\n"
@@ -8918,8 +9968,8 @@ async def cmd_start(message: Message):
 async def cmd_groups(message: Message):
     save_user_profile(message.from_user, message.chat.id)
     has_group = get_user_settings(message.chat.id).get("group_id") is not None
-    await _send_text(
-        message,
+    await _send_menu(
+        message, "groups",
         "<b>Выбор группы</b>\nШаг 1 из 3 · Выберите курс:",
         group_course_keyboard(include_menu=has_group),
     )
@@ -8929,7 +9979,8 @@ async def cmd_groups(message: Message):
 async def cmd_teacher(message: Message):
     save_user_profile(message.from_user, message.chat.id)
     set_pending_action(message.chat.id, "teacher_search")
-    await _send_text(message, "<b>Преподаватель</b>\nОтправьте фамилию или ФИО.")
+    await _send_menu(message, "teachers",
+                     "<b>Преподаватель</b>\nОтправьте фамилию или ФИО.")
 
 
 @dp.message(BotCommandFilter("today"))
@@ -9135,7 +10186,11 @@ async def cb_broadcast(callback: CallbackQuery):
     save_user_profile(callback.from_user, callback.message.chat.id)
     set_pending_action(callback.message.chat.id, "broadcast_compose")
     await callback.answer()
-    await callback.message.answer(BROADCAST_RULES + "\n\nОтправьте одно сообщение: текст, фото, видео или документ.")
+    await _send_menu(
+        callback, "broadcast",
+        BROADCAST_RULES
+        + "\n\nОтправьте одно сообщение: текст, фото, видео или документ.",
+    )
 
 
 @dp.callback_query(F.data.startswith("broadcast:type:"))
@@ -9266,6 +10321,1383 @@ async def on_successful_payment(message: Message):
 
 
 # ============================================================
+# ЧИТЫ: ЭКРАНЫ И ОБРАБОТЧИКИ
+# ============================================================
+#
+# Публичные экраны: раздел, список, поиск, папки, карточка чита.
+# Отправка материалов и создание папок идут через проверку: пользователь
+# получает статус pending, решение принимается в панели управления.
+# Панель видна только ID из ADMIN_IDS и только в личных сообщениях.
+
+
+def is_cheat_moderator(user_id) -> bool:
+    """Доступ к управлению читами — только ID из ADMIN_IDS."""
+    try:
+        return int(user_id) in ADMIN_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+def _cheat_actor_id(destination) -> Optional[int]:
+    user = getattr(destination, "from_user", None)
+    value = getattr(user, "id", None)
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _cheat_chat(destination):
+    chat = getattr(destination, "chat", None)
+    if chat is None:
+        chat = getattr(getattr(destination, "message", None), "chat", None)
+    return chat
+
+
+def _cheat_is_private(destination) -> bool:
+    return getattr(_cheat_chat(destination), "type", "private") == "private"
+
+
+def _cheat_bot(destination):
+    """Bot для уведомлений: из сообщения или из callback-а."""
+    bot = getattr(destination, "bot", None)
+    if bot is None:
+        bot = getattr(getattr(destination, "message", None), "bot", None)
+    return bot
+
+
+def _cheat_callback_int(data: str, index: int, default: int = 0) -> int:
+    parts = (data or "").split(":")
+    try:
+        return int(parts[index])
+    except (IndexError, TypeError, ValueError):
+        return default
+
+
+def _cheat_short(value, limit: int = 40) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _cheat_folder_label(folder: dict) -> str:
+    """Короткое имя папки для кнопок: у преподавателя — фамилия с инициалами."""
+    staff_id = folder.get("staff_id")
+    if folder.get("kind") == CHEAT_KIND_TEACHER and staff_id in STAFF_BY_ID:
+        return STAFF_BY_ID[int(staff_id)].short_name
+    return folder.get("title") or ""
+
+
+def _cheat_list_label(cheat: dict, folders: dict) -> str:
+    title = _cheat_short(cheat.get("title"), 38)
+    folder = folders.get(cheat.get("folder_id"))
+    if folder:
+        return f"{title} · {_cheat_short(_cheat_folder_label(folder), 22)}"
+    return title
+
+
+def _cheat_page_row(prefix: str, page: int, pages: int) -> list:
+    if pages <= 1:
+        return []
+    return [
+        InlineKeyboardButton(text="←", callback_data=f"{prefix}{page - 1}"),
+        InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="cheat:noop"),
+        InlineKeyboardButton(text="→", callback_data=f"{prefix}{page + 1}"),
+    ]
+
+
+def _cheat_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Отмена", callback_data="cheat:cancel"),
+    ]])
+
+
+def _cheat_home_keyboard(*, moderator: bool, private: bool,
+                         has_subscriptions: bool) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="Поиск по ключевым словам",
+                              callback_data="cheat:search")],
+        [InlineKeyboardButton(text="Список читов", callback_data="cheat:list:0"),
+         InlineKeyboardButton(text="Папки", callback_data="cheat:folders:0")],
+    ]
+    if has_subscriptions:
+        rows.append([InlineKeyboardButton(text="Мои папки", callback_data="cheat:my")])
+    if private:
+        rows.append([
+            InlineKeyboardButton(text="Предложить чит", callback_data="cheat:new"),
+            InlineKeyboardButton(text="Предложить папку",
+                                 callback_data="cheat:folder_new"),
+        ])
+    if moderator and private:
+        rows.append([InlineKeyboardButton(text="Управление",
+                                         callback_data="cheat:panel")])
+    rows.append([InlineKeyboardButton(text="Главное меню", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _cheat_open_keyboard(cheat: dict, folder: Optional[dict], *, back: str,
+                         page: int, subscribed: bool,
+                         moderator: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if back == "folder" and folder:
+        rows.append([InlineKeyboardButton(
+            text="← К папке",
+            callback_data=f"cheat:folder:{folder['id']}:{page}",
+        )])
+    elif back == "srch":
+        rows.append([InlineKeyboardButton(text="← К результатам",
+                                         callback_data=f"cheat:srch:{page}")])
+    elif back == "list":
+        rows.append([InlineKeyboardButton(text="← К списку",
+                                         callback_data=f"cheat:list:{page}")])
+    if folder:
+        row = [InlineKeyboardButton(
+            text="Открыть папку",
+            callback_data=f"cheat:folder:{folder['id']}:0",
+        )]
+        if not subscribed:
+            row.append(InlineKeyboardButton(
+                text="Подписаться",
+                callback_data=f"cheat:sub:{folder['id']}:1",
+            ))
+        rows.append(row)
+    if moderator:
+        rows.append([InlineKeyboardButton(text="Удалить чит",
+                                         callback_data=f"cheat:del:c:{cheat['id']}")])
+    rows.append([InlineKeyboardButton(text="Читы", callback_data="cheats"),
+                 InlineKeyboardButton(text="Главное меню", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _cheat_folder_kind_keyboard(*, moderator: bool) -> InlineKeyboardMarkup:
+    prefix = "cheat:panel:kind:" if moderator else "cheat:folder_kind:"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="По преподавателю",
+                             callback_data=f"{prefix}{CHEAT_KIND_TEACHER}")],
+        [InlineKeyboardButton(text="По теме",
+                             callback_data=f"{prefix}{CHEAT_KIND_TOPIC}")],
+        [InlineKeyboardButton(text="Отмена", callback_data="cheat:cancel")],
+    ])
+
+
+def _cheat_staff_keyboard(matches: list, typed_title: str) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=member.full_name,
+                                  callback_data=f"cheat:staff:{member.staff_id}")]
+            for member in matches[:6]]
+    rows.append([InlineKeyboardButton(
+        text=f"Оставить «{_cheat_short(typed_title, 30)}»",
+        callback_data="cheat:staff:0",
+    )])
+    rows.append([InlineKeyboardButton(text="Отмена", callback_data="cheat:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _cheat_author_name(user) -> str:
+    """Подпись автора для карточки проверки. В публичных экранах не используется."""
+    name = (getattr(user, "full_name", "") or "").strip()
+    username = (getattr(user, "username", "") or "").strip()
+    if name and username:
+        return f"{name} (@{username})"
+    return name or (f"@{username}" if username else "")
+
+
+def _cheat_media(message) -> tuple:
+    """(тип, file_id) вложения: фото или документ. Иначе ('', '')."""
+    photo = getattr(message, "photo", None)
+    if photo:
+        return "photo", photo[-1].file_id
+    document = getattr(message, "document", None)
+    if document:
+        return "document", document.file_id
+    return "", ""
+
+
+def _cheat_media_title(message, media_type: str) -> str:
+    """Название для файла без подписи: имя документа или тип файла."""
+    document = getattr(message, "document", None)
+    name = (getattr(document, "file_name", "") or "").strip()
+    if name:
+        return re.sub(r"\.[^.]+$", "", name)
+    return "Фото" if media_type == "photo" else "Файл"
+
+
+def _cheat_pending_folder(pending: str) -> int:
+    _, _, argument = (pending or "").partition(":")
+    try:
+        return int(argument or 0)
+    except ValueError:
+        return 0
+
+
+async def _cheat_answer(callback, text: Optional[str] = None, *,
+                        alert: bool = False) -> None:
+    """Ответ на нажатие кнопки. Повторный ответ не должен ломать сценарий."""
+    try:
+        await callback.answer(text, show_alert=alert)
+    except Exception:
+        logger.debug("Не удалось ответить на нажатие кнопки читов",
+                     exc_info=True)
+
+
+async def _cheat_notify(bot, chat_id, text: str, reply_markup=None) -> bool:
+    """Личное уведомление. Недоставленное уведомление не ломает сценарий."""
+    if bot is None or not chat_id:
+        return False
+    try:
+        await bot.send_message(int(chat_id), text, reply_markup=reply_markup)
+        return True
+    except Exception:
+        logger.warning("Уведомление о чите не доставлено", exc_info=True)
+        return False
+
+
+async def _send_cheat_content(bot, chat_id: int, cheat: dict,
+                              folder: Optional[dict], *,
+                              prefix: str = "", reply_markup=None) -> bool:
+    """Карточка чита в чат: текст либо вложение по file_id."""
+    if bot is None:
+        return False
+    try:
+        if prefix:
+            await bot.send_message(chat_id, prefix)
+        media_type = cheat.get("media_type") or ""
+        text = cheat_card_text(
+            cheat, folder, max_length=1000 if media_type else 4000
+        )
+        if media_type == "photo":
+            await bot.send_photo(chat_id, cheat["media_file_id"], caption=text,
+                                 reply_markup=reply_markup)
+        elif media_type == "document":
+            await bot.send_document(chat_id, cheat["media_file_id"],
+                                    caption=text, reply_markup=reply_markup)
+        else:
+            await bot.send_message(chat_id, text, reply_markup=reply_markup)
+        return True
+    except Exception:
+        logger.warning("Чит не доставлен в чат", exc_info=True)
+        return False
+
+
+async def _send_cheat_media(destination, cheat: dict, caption: str,
+                            reply_markup) -> bool:
+    """Вложение чита в ответ на кнопку: новым сообщением, без правки."""
+    target = _answer_target(destination)
+    try:
+        if cheat.get("media_type") == "photo":
+            sent = await target.answer_photo(cheat["media_file_id"],
+                                             caption=caption,
+                                             reply_markup=reply_markup)
+        else:
+            sent = await target.answer_document(cheat["media_file_id"],
+                                                caption=caption,
+                                                reply_markup=reply_markup)
+    except Exception:
+        logger.exception("Не удалось отправить вложение чита")
+        return False
+    # «media» не совпадает ни с text, ни с photo: следующий экран уйдёт
+    # новым сообщением, а вложение останется в истории чата.
+    remember_bot_message(_destination_chat_id(destination),
+                         getattr(sent, "message_id", None), "media")
+    return True
+
+
+# --- экраны ----------------------------------------------------------
+
+
+async def _show_cheats_home(destination) -> None:
+    chat_id = _destination_chat_id(destination)
+    stats = cheat_stats()
+    mine = len(subscribed_cheat_folders(chat_id)) if chat_id is not None else 0
+    lines = [
+        premium_title("Читы"),
+        "",
+        "Любая информация, которая облегчает учёбу: конспекты, шпаргалки, "
+        "ответы, полезные ссылки.",
+        "",
+        f"Опубликовано: {stats['cheats']} "
+        f"{_plural(stats['cheats'], 'чит', 'чита', 'читов')} · "
+        f"{stats['folders']} "
+        f"{_plural(stats['folders'], 'папка', 'папки', 'папок')}",
+    ]
+    if mine:
+        lines.append(f"Моих подписок: {mine}")
+    await _send_menu(destination, "cheats", "\n".join(lines),
+                     _cheat_home_keyboard(
+        moderator=is_cheat_moderator(_cheat_actor_id(destination)),
+        private=_cheat_is_private(destination),
+        has_subscriptions=bool(mine),
+    ))
+
+
+async def _show_cheat_list(destination, page: int = 0) -> None:
+    items, total = list_cheats(page)
+    page, pages, _ = cheat_pagination(page, total)
+    folders = cheat_folders_by_ids({cheat["folder_id"] for cheat in items})
+    if items:
+        text = (f"<b>Список читов</b>\nВсего: {total}\n"
+                "Новые сверху. Откройте чит, чтобы посмотреть содержимое.")
+    else:
+        text = ("<b>Список читов</b>\n\nПока ничего не опубликовано. "
+                "Можете предложить первый чит.")
+    rows = [[InlineKeyboardButton(
+        text=_cheat_list_label(cheat, folders),
+        callback_data=f"cheat:open:{cheat['id']}:list:{page}",
+    )] for cheat in items]
+    page_row = _cheat_page_row("cheat:list:", page, pages)
+    if page_row:
+        rows.append(page_row)
+    rows.append([InlineKeyboardButton(text="Поиск", callback_data="cheat:search"),
+                 InlineKeyboardButton(text="Папки", callback_data="cheat:folders:0"),
+                 InlineKeyboardButton(text="Читы", callback_data="cheats")])
+    await _send_text(destination, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_cheat_search(destination, query: str, page: int = 0, *,
+                             save: bool = True) -> None:
+    chat_id = _destination_chat_id(destination)
+    query = (query or "").strip()
+    if save and chat_id is not None:
+        save_cheat_search(chat_id, query)
+    terms = cheat_query_terms(query)
+    folders = search_cheat_folders(query)
+    items = search_cheats(query)
+    total = len(items)
+    page, pages, offset = cheat_pagination(page, total)
+    visible = items[offset:offset + CHEAT_PAGE_SIZE]
+    folder_map = cheat_folders_by_ids({cheat["folder_id"] for cheat in visible})
+    shown = html.escape(_cheat_short(query, 40))
+    if not terms:
+        text = "<b>Поиск читов</b>\nОтправьте хотя бы одно слово."
+    elif not folders and not items:
+        text = (f"<b>Поиск: «{shown}»</b>\n\nНичего не найдено. "
+                "Попробуйте другие ключевые слова.")
+    else:
+        text = f"<b>Поиск: «{shown}»</b>\nНайдено читов: {total}"
+        if folders:
+            text += f"\nПапок: {len(folders)}"
+    counts = cheat_folder_counts() if folders else {}
+    rows = [[InlineKeyboardButton(
+        text=f"{_cheat_kind_label(folder)} · "
+             f"{_cheat_short(_cheat_folder_label(folder), 34)} · "
+             f"{counts.get(folder['id'], 0)}",
+        callback_data=f"cheat:folder:{folder['id']}:0",
+    )] for folder in folders]
+    rows += [[InlineKeyboardButton(
+        text=_cheat_list_label(cheat, folder_map),
+        callback_data=f"cheat:open:{cheat['id']}:srch:{page}",
+    )] for cheat in visible]
+    page_row = _cheat_page_row("cheat:srch:", page, pages)
+    if page_row:
+        rows.append(page_row)
+    rows.append([InlineKeyboardButton(text="Новый поиск",
+                                     callback_data="cheat:search"),
+                 InlineKeyboardButton(text="Читы", callback_data="cheats")])
+    await _send_text(destination, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_cheat_folders(destination, page: int = 0, *,
+                              only_mine: bool = False) -> None:
+    chat_id = _destination_chat_id(destination)
+    items, total = list_cheat_folders(
+        page, chat_id=chat_id if only_mine else None
+    )
+    page, pages, _ = cheat_pagination(page, total)
+    counts = cheat_folder_counts()
+    subscribed = {folder["id"] for folder in subscribed_cheat_folders(chat_id)} \
+        if chat_id is not None else set()
+    title = "Мои папки" if only_mine else "Папки"
+    if items:
+        text = (f"<b>{title}</b>\nВсего: {total}\n"
+                "Папка собирает читы по преподавателю или теме. "
+                "Откройте папку, чтобы подписаться на новые читы.")
+    elif only_mine:
+        text = (f"<b>{title}</b>\n\nВы пока ни на что не подписаны. "
+                "Откройте любую папку и нажмите «Подписаться».")
+    else:
+        text = (f"<b>{title}</b>\n\nПапок пока нет. "
+                "Предложите первую — по преподавателю или по теме.")
+    rows = []
+    for folder in items:
+        mark = "✓ " if folder["id"] in subscribed else ""
+        rows.append([InlineKeyboardButton(
+            text=f"{mark}{_cheat_kind_label(folder)} · "
+                 f"{_cheat_short(_cheat_folder_label(folder), 34)} · "
+                 f"{counts.get(folder['id'], 0)}",
+            callback_data=f"cheat:folder:{folder['id']}:0",
+        )])
+    page_row = _cheat_page_row("cheat:folders:", page, pages)
+    if page_row:
+        rows.append(page_row)
+    rows.append([InlineKeyboardButton(text="Список читов",
+                                     callback_data="cheat:list:0"),
+                 InlineKeyboardButton(text="Читы", callback_data="cheats")])
+    await _send_text(destination, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_cheat_folder(destination, folder: dict, page: int = 0, *,
+                             header: str = "") -> None:
+    chat_id = _destination_chat_id(destination)
+    moderator = is_cheat_moderator(_cheat_actor_id(destination))
+    items, total = list_cheats(page, folder_id=folder["id"])
+    page, pages, _ = cheat_pagination(page, total)
+    subscribed = bool(
+        chat_id is not None
+        and cheat_folder_subscription(chat_id, folder["id"])
+    )
+    text = cheat_folder_text(
+        folder, total, cheat_folder_subscriber_count(folder["id"])
+    )
+    if header:
+        text = f"{header}\n\n{text}"
+    rows = [[InlineKeyboardButton(
+        text="Отписаться" if subscribed else "Подписаться",
+        callback_data=f"cheat:sub:{folder['id']}:{0 if subscribed else 1}",
+    )]]
+    if _cheat_is_private(destination):
+        rows.append([InlineKeyboardButton(
+            text="Предложить чит в папку",
+            callback_data=f"cheat:newpick:{folder['id']}",
+        )])
+    rows += [[InlineKeyboardButton(
+        text=_cheat_short(cheat["title"], 60),
+        callback_data=f"cheat:open:{cheat['id']}:folder:{page}",
+    )] for cheat in items]
+    page_row = _cheat_page_row(f"cheat:folder:{folder['id']}:", page, pages)
+    if page_row:
+        rows.append(page_row)
+    rows.append([InlineKeyboardButton(text="← К папкам",
+                                     callback_data="cheat:folders:0"),
+                 InlineKeyboardButton(text="Читы", callback_data="cheats")])
+    if moderator:
+        rows.append([InlineKeyboardButton(
+            text="Удалить папку", callback_data=f"cheat:del:f:{folder['id']}",
+        )])
+    await _send_text(destination, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_cheat(destination, cheat: dict, folder: Optional[dict], *,
+                      back: str = "list", page: int = 0, header: str = "",
+                      keyboard=None) -> None:
+    """Карточка чита: текст либо вложение с подписью."""
+    if keyboard is None:
+        chat_id = _destination_chat_id(destination)
+        keyboard = _cheat_open_keyboard(
+            cheat, folder, back=back, page=page,
+            subscribed=bool(
+                folder and chat_id is not None
+                and cheat_folder_subscription(chat_id, folder["id"])
+            ),
+            moderator=is_cheat_moderator(_cheat_actor_id(destination)),
+        )
+    media_type = cheat.get("media_type") or ""
+    text = cheat_card_text(cheat, folder, max_length=1000 if media_type else 4000)
+    if media_type and header:
+        # Подпись к файлу короткая: шапка уходит отдельным сообщением.
+        await _send_text(destination, header)
+    elif header:
+        text = f"{header}\n\n{text}"
+    if not media_type:
+        await _send_text(destination, text, keyboard)
+        return
+    await _send_cheat_media(destination, cheat, text, keyboard)
+
+
+async def _show_cheat_folder_picker(destination, page: int, *,
+                                    pick_prefix: str, page_prefix: str,
+                                    title: str) -> None:
+    """Выбор папки перед отправкой чита."""
+    items, total = list_cheat_folders(page)
+    page, pages, _ = cheat_pagination(page, total)
+    rows = [[InlineKeyboardButton(text="Без папки", callback_data=f"{pick_prefix}0")]]
+    rows += [[InlineKeyboardButton(
+        text=f"{_cheat_kind_label(folder)} · "
+             f"{_cheat_short(_cheat_folder_label(folder), 40)}",
+        callback_data=f"{pick_prefix}{folder['id']}",
+    )] for folder in items]
+    page_row = _cheat_page_row(page_prefix, page, pages)
+    if page_row:
+        rows.append(page_row)
+    rows.append([InlineKeyboardButton(text="Отмена", callback_data="cheat:cancel")])
+    text = (f"<b>{title}</b>\nВыберите папку, в которую попадёт чит."
+            if items else
+            f"<b>{title}</b>\nПапок пока нет — чит можно отправить без папки.")
+    await _send_text(destination, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_cheat_panel(destination) -> None:
+    stats = cheat_stats()
+
+    def count(value: int, one: str, few: str, many: str) -> str:
+        return f"{value} {_plural(value, one, few, many)}"
+
+    text = (
+        "<b>Управление читами</b>\n\n"
+        f"Опубликовано: {count(stats['cheats'], 'чит', 'чита', 'читов')} · "
+        f"{count(stats['folders'], 'папка', 'папки', 'папок')}\n"
+        f"Подписок: {stats['subscriptions']}\n"
+        f"На проверке: {count(stats['pending_cheats'], 'чит', 'чита', 'читов')} · "
+        f"{count(stats['pending_folders'], 'папка', 'папки', 'папок')}"
+    )
+    rows = [
+        [InlineKeyboardButton(text="Добавить чит",
+                             callback_data="cheat:panel:add")],
+        [InlineKeyboardButton(text="Создать папку",
+                             callback_data="cheat:panel:folder")],
+        [InlineKeyboardButton(
+            text=f"На проверке · "
+                 f"{stats['pending_cheats'] + stats['pending_folders']}",
+            callback_data="cheat:panel:queue",
+        )],
+        [InlineKeyboardButton(text="Список читов", callback_data="cheat:list:0"),
+         InlineKeyboardButton(text="Папки", callback_data="cheat:folders:0")],
+        [InlineKeyboardButton(text="← Назад", callback_data="cheats")],
+    ]
+    await _send_text(destination, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_cheat_queue(destination) -> None:
+    folders = pending_cheat_folders()
+    cheats = pending_cheats()
+    rows = [[InlineKeyboardButton(
+        text=f"Папка · {_cheat_short(_cheat_folder_label(folder), 45)}",
+        callback_data=f"cheat:mod:f:{folder['id']}",
+    )] for folder in folders]
+    rows += [[InlineKeyboardButton(
+        text=f"Чит · {_cheat_short(cheat['title'], 50)}",
+        callback_data=f"cheat:mod:c:{cheat['id']}",
+    )] for cheat in cheats]
+    rows.append([InlineKeyboardButton(text="← Назад", callback_data="cheat:panel")])
+    if folders or cheats:
+        text = (f"<b>На проверке</b>\nПапок: {len(folders)} · "
+                f"читов: {len(cheats)}\nОткройте заявку, чтобы посмотреть "
+                "содержимое и принять решение.")
+    else:
+        text = "<b>На проверке</b>\nНичего не ждёт решения."
+    await _send_text(destination, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_pending_cheat(destination, cheat: dict) -> None:
+    folder = get_cheat_folder(cheat["folder_id"]) if cheat["folder_id"] else None
+    header = "<b>Чит на проверке</b>"
+    author = cheat.get("author_name")
+    if author:
+        header += f"\nАвтор: {html.escape(author)}"
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Одобрить",
+                             callback_data=f"cheat:mod:c:{cheat['id']}:ok"),
+         InlineKeyboardButton(text="Отклонить",
+                             callback_data=f"cheat:mod:c:{cheat['id']}:no")],
+        [InlineKeyboardButton(text="← К очереди",
+                             callback_data="cheat:panel:queue")],
+    ])
+    await _show_cheat(destination, cheat, folder, back="none", page=0,
+                      header=header, keyboard=keyboard)
+
+
+async def _show_pending_folder(destination, folder: dict) -> None:
+    header = "<b>Папка на проверке</b>"
+    author = folder.get("author_name")
+    if author:
+        header += f"\nАвтор: {html.escape(author)}"
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Одобрить",
+                             callback_data=f"cheat:mod:f:{folder['id']}:ok"),
+         InlineKeyboardButton(text="Отклонить",
+                             callback_data=f"cheat:mod:f:{folder['id']}:no")],
+        [InlineKeyboardButton(text="← К очереди",
+                             callback_data="cheat:panel:queue")],
+    ])
+    await _send_text(destination, f"{header}\n\n"
+                                 f"{cheat_folder_text(folder, 0, 0)}", keyboard)
+
+
+# --- отправка материалов ---------------------------------------------
+
+
+async def _start_cheat_submit(destination, folder: Optional[dict], *,
+                              moderator: bool) -> None:
+    chat_id = _destination_chat_id(destination)
+    set_pending_action(chat_id, f"cheat_submit:{folder['id'] if folder else 0}")
+    lines = [f"<b>{'Добавить чит' if moderator else 'Предложить чит'}</b>"]
+    if folder:
+        lines.append(f"Папка: {html.escape(folder['title'])}")
+    lines += [
+        "",
+        "Отправьте одно сообщение:",
+        "• первая строка — название;",
+        "• дальше — сам чит;",
+        "• можно прикрепить фото или файл — тогда название берётся "
+        "из первой строки подписи.",
+        "",
+        "Ключевые слова для поиска: добавьте #тег или строку "
+        "«Ключевые слова: …» после названия.",
+    ]
+    if moderator:
+        lines += ["", "Чит публикуется сразу."]
+    await _send_text(destination, "\n".join(lines), _cheat_cancel_keyboard())
+
+
+async def _start_folder_submit(destination, kind: str, *,
+                               moderator: bool) -> None:
+    chat_id = _destination_chat_id(destination)
+    set_pending_action(chat_id, f"folder_submit:{kind}")
+    teacher = kind == CHEAT_KIND_TEACHER
+    lines = [
+        f"<b>{'Создать папку' if moderator else 'Предложить папку'} "
+        f"{'по преподавателю' if teacher else 'по теме'}</b>",
+        "",
+        "Отправьте одним сообщением:",
+        "• первая строка — название"
+        + (" (фамилия или ФИО преподавателя)" if teacher else "") + ";",
+        "• дальше — описание, если нужно.",
+        "",
+        ("Папка публикуется сразу." if moderator else
+         "После публикации на папку можно будет подписаться."),
+    ]
+    await _send_text(destination, "\n".join(lines), _cheat_cancel_keyboard())
+
+
+async def _notify_cheat_moderators(bot, cheat: dict,
+                                   folder: Optional[dict], author: str) -> None:
+    """Новая заявка — тем, кто ведёт проверку."""
+    if bot is None:
+        return
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Одобрить",
+                             callback_data=f"cheat:mod:c:{cheat['id']}:ok"),
+        InlineKeyboardButton(text="Отклонить",
+                             callback_data=f"cheat:mod:c:{cheat['id']}:no"),
+    ]])
+    header = "<b>Новый чит на проверке</b>"
+    if author:
+        header += f"\nАвтор: {html.escape(author)}"
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            await bot.send_message(admin_id, header, reply_markup=keyboard)
+        except Exception:
+            logger.exception("Не удалось отправить заявку на проверку")
+            continue
+        await _send_cheat_content(bot, admin_id, cheat, folder)
+
+
+async def _notify_folder_moderators(bot, folder: dict, author: str) -> None:
+    if bot is None:
+        return
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Одобрить",
+                             callback_data=f"cheat:mod:f:{folder['id']}:ok"),
+        InlineKeyboardButton(text="Отклонить",
+                             callback_data=f"cheat:mod:f:{folder['id']}:no"),
+    ]])
+    header = "<b>Новая папка на проверке</b>"
+    if author:
+        header += f"\nАвтор: {html.escape(author)}"
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            await bot.send_message(
+                admin_id,
+                f"{header}\n\n{cheat_folder_text(folder, 0, 0)}",
+                reply_markup=keyboard,
+            )
+        except Exception:
+            logger.exception("Не удалось отправить заявку на проверку")
+
+
+async def _notify_cheat_folder_subscribers(bot, cheat: dict,
+                                           folder: dict) -> int:
+    """Новый чит — всем подписчикам папки. Возвращает число доставок."""
+    if bot is None:
+        return 0
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Открыть папку",
+                             callback_data=f"cheat:folder:{folder['id']}:0"),
+        InlineKeyboardButton(text="Отписаться",
+                             callback_data=f"cheat:sub:{folder['id']}:0"),
+    ]])
+    prefix = f"<b>Новый чит в папке «{html.escape(folder['title'])}»</b>"
+    delivered = 0
+    for chat_id in cheat_folder_subscribers(folder["id"]):
+        # Автор получает отдельное уведомление о публикации.
+        if chat_id == cheat.get("created_by"):
+            continue
+        if await _send_cheat_content(bot, chat_id, cheat, folder,
+                                     prefix=prefix, reply_markup=keyboard):
+            delivered += 1
+        await asyncio.sleep(0.05)
+    return delivered
+
+
+async def _accept_cheat_submission(message: Message, pending: str) -> None:
+    """Сохраняет чит из сообщения пользователя и отправляет его на проверку."""
+    chat_id = message.chat.id
+    folder_id = _cheat_pending_folder(pending)
+    user = getattr(message, "from_user", None)
+    moderator = is_cheat_moderator(getattr(user, "id", None))
+    media_type, file_id = _cheat_media(message)
+    raw = ((getattr(message, "caption", "") or "") if media_type
+           else (getattr(message, "text", "") or ""))
+    if not media_type and not raw.strip():
+        await message.answer("Поддерживаются текст, фото и файлы.")
+        return
+
+    submission = parse_cheat_submission(
+        raw, has_media=bool(media_type),
+        fallback_title=_cheat_media_title(message, media_type),
+    )
+    error = submission.error or cheat_submission_error(
+        submission, has_media=bool(media_type)
+    )
+    if error:
+        # Заявка остаётся в режиме ожидания: можно сразу отправить заново.
+        await message.answer(f"{error}\n\nПопробуйте ещё раз.")
+        return
+
+    folder = get_cheat_folder(folder_id, statuses=("approved",)) if folder_id else None
+    if folder_id and not folder:
+        set_pending_action(chat_id, "")
+        await message.answer("Папка не найдена. Отправьте чит заново.")
+        return
+
+    keywords = extract_cheat_keywords(
+        submission.title, submission.content, submission.keywords
+    )
+    author_name = "" if moderator else _cheat_author_name(user)
+    cheat_id = create_cheat(
+        title=submission.title,
+        content=submission.content,
+        keywords=keywords,
+        folder_id=folder["id"] if folder else None,
+        media_type=media_type,
+        media_file_id=file_id,
+        status="approved" if moderator else "pending",
+        # У материалов из панели управления автор не сохраняется.
+        created_by=None if moderator else getattr(user, "id", None),
+        author_name=author_name,
+    )
+    set_pending_action(chat_id, "")
+    cheat = get_cheat(cheat_id)
+    bot = _cheat_bot(message)
+
+    if moderator:
+        delivered = 0
+        if folder and bot is not None:
+            delivered = await _notify_cheat_folder_subscribers(bot, cheat, folder)
+        header = "<b>Чит опубликован</b>"
+        if folder and delivered:
+            header += f"\nПодписчикам папки отправлено: {delivered}."
+        await _show_cheat(message, cheat, folder, back="home", page=0,
+                          header=header)
+        return
+
+    await _show_cheat(
+        message, cheat, folder, back="home", page=0,
+        header="<b>Отправлено на проверку</b>\n"
+               "После публикации чит появится в списке.",
+    )
+    await _notify_cheat_moderators(bot, cheat, folder, author_name)
+
+
+async def _accept_folder_submission(message: Message, pending: str) -> None:
+    """Создаёт заявку на папку из сообщения пользователя."""
+    chat_id = message.chat.id
+    kind = (pending or "").partition(":")[2]
+    if kind not in CHEAT_KINDS:
+        set_pending_action(chat_id, "")
+        return
+    text = (getattr(message, "text", "") or "").replace("\r\n", "\n").strip()
+    if not text:
+        await message.answer("Отправьте название папки первой строкой.")
+        return
+    lines = text.split("\n")
+    title = lines[0].strip()
+    description = "\n".join(lines[1:]).strip()
+    if len(title) > CHEAT_FOLDER_TITLE_MAX:
+        await message.answer(
+            f"Название длиннее {CHEAT_FOLDER_TITLE_MAX} символов — сократите его."
+        )
+        return
+    if len(description) > CHEAT_FOLDER_DESC_MAX:
+        await message.answer(
+            f"Описание длиннее {CHEAT_FOLDER_DESC_MAX} символов — сократите его."
+        )
+        return
+
+    if kind == CHEAT_KIND_TEACHER:
+        matches = search_staff(title)
+        if len(matches) > 1:
+            # Неоднозначную фамилию уточняем до создания папки: черновик
+            # ждёт выбора, а режим ожидания снимается.
+            save_cheat_draft(chat_id, {
+                "kind": kind, "title": title, "description": description,
+            })
+            set_pending_action(chat_id, "")
+            await message.answer(
+                "Найдено несколько преподавателей. Выберите нужного:",
+                reply_markup=_cheat_staff_keyboard(matches, title),
+            )
+            return
+        if len(matches) == 1:
+            await _create_cheat_folder(message, title=matches[0].full_name,
+                                       kind=kind, description=description,
+                                       staff_id=matches[0].staff_id)
+            return
+    await _create_cheat_folder(message, title=title, kind=kind,
+                               description=description)
+
+
+async def _create_cheat_folder(destination, *, title: str, kind: str,
+                               description: str = "",
+                               staff_id: Optional[int] = None) -> None:
+    """Создаёт папку (сразу или через проверку) и отвечает пользователю."""
+    chat_id = _destination_chat_id(destination)
+    user = getattr(destination, "from_user", None)
+    moderator = is_cheat_moderator(getattr(user, "id", None))
+    if chat_id is not None:
+        set_pending_action(chat_id, "")
+        clear_cheat_draft(chat_id)
+
+    existing = find_cheat_folder(title, staff_id)
+    if existing is not None:
+        if existing["status"] == "approved":
+            await _show_cheat_folder(destination, existing, 0,
+                                     header="<b>Такая папка уже есть</b>")
+        else:
+            await _send_text(
+                destination,
+                "<b>Такая папка уже отправлена на проверку</b>",
+                _cheat_home_keyboard(moderator=moderator,
+                                     private=_cheat_is_private(destination),
+                                     has_subscriptions=False),
+            )
+        return
+
+    author_name = "" if moderator else _cheat_author_name(user)
+    folder_id = create_cheat_folder(
+        title=title, kind=kind, description=description, staff_id=staff_id,
+        status="approved" if moderator else "pending",
+        created_by=None if moderator else getattr(user, "id", None),
+        author_name=author_name,
+    )
+    folder = get_cheat_folder(folder_id)
+    if moderator:
+        await _show_cheat_folder(destination, folder, 0,
+                                 header="<b>Папка создана</b>")
+        return
+    await _send_text(
+        destination,
+        "<b>Отправлено на проверку</b>\n"
+        "После публикации на папку можно будет подписаться.\n\n"
+        + cheat_folder_text(folder, 0, 0),
+        _cheat_home_keyboard(moderator=False, private=True,
+                             has_subscriptions=False),
+    )
+    await _notify_folder_moderators(_cheat_bot(destination), folder, author_name)
+
+
+async def _handle_cheat_pending(message: Message, pending: str) -> bool:
+    """True — сообщение относится к разделу читов и уже обработано."""
+    kind = (pending or "").partition(":")[0]
+    if kind == "cheat_search":
+        set_pending_action(message.chat.id, "")
+        await _show_cheat_search(message, getattr(message, "text", "") or "")
+        return True
+    if kind == "cheat_submit":
+        await _accept_cheat_submission(message, pending)
+        return True
+    if kind == "folder_submit":
+        await _accept_folder_submission(message, pending)
+        return True
+    return False
+
+
+def parse_cheats_text(text: str) -> tuple:
+    """«читы» -> (True, ''), «читы математика» -> (True, 'математика')."""
+    match = _CHEATS_TEXT_RE.fullmatch(clean_text(text).casefold())
+    if not match:
+        return False, ""
+    return True, clean_text(match.group("query") or "")
+
+
+# --- решения по заявкам ----------------------------------------------
+
+
+async def _decide_cheat(bot, cheat_id: int, approve: bool) -> Optional[dict]:
+    """Публикует или отклоняет чит. None — заявка уже обработана."""
+    cheat = get_cheat(cheat_id)
+    if not cheat or cheat["status"] != "pending":
+        return None
+    update_cheat_status(cheat_id, "approved" if approve else "rejected")
+    cheat = get_cheat(cheat_id)
+    if bot is None:
+        return cheat
+    folder = (get_cheat_folder(cheat["folder_id"], statuses=("approved",))
+              if cheat["folder_id"] else None)
+    author = cheat.get("created_by")
+    title = html.escape(cheat["title"])
+    if approve:
+        if folder:
+            await _notify_cheat_folder_subscribers(bot, cheat, folder)
+        if author:
+            await _cheat_notify(
+                bot, author, f"Чит «{title}» опубликован.",
+                InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="Открыть чит",
+                        callback_data=f"cheat:open:{cheat['id']}:list:0",
+                    ),
+                ]]),
+            )
+    elif author:
+        await _cheat_notify(bot, author, f"Чит «{title}» не опубликован.")
+    return cheat
+
+
+async def _decide_cheat_folder(bot, folder_id: int,
+                               approve: bool) -> Optional[dict]:
+    folder = get_cheat_folder(folder_id)
+    if not folder or folder["status"] != "pending":
+        return None
+    update_cheat_folder_status(folder_id, "approved" if approve else "rejected")
+    folder = get_cheat_folder(folder_id)
+    author = folder.get("created_by")
+    if bot is None or not author:
+        return folder
+    title = html.escape(folder["title"])
+    if approve:
+        await _cheat_notify(
+            bot, author, f"Папка «{title}» опубликована.",
+            InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="Открыть папку",
+                    callback_data=f"cheat:folder:{folder['id']}:0",
+                ),
+            ]]),
+        )
+    else:
+        await _cheat_notify(bot, author, f"Папка «{title}» не опубликована.")
+    return folder
+
+
+async def _cheat_drop_keyboard(callback) -> None:
+    """Убирает кнопки у сообщения с уже решённой заявкой."""
+    edit = getattr(getattr(callback, "message", None), "edit_reply_markup", None)
+    if edit is None:
+        return
+    try:
+        await edit(reply_markup=None)
+    except Exception:
+        logger.debug("Не удалось убрать кнопки заявки", exc_info=True)
+
+
+# --- команды и кнопки ------------------------------------------------
+
+
+@dp.message(BotCommandFilter("cheats"))
+async def cmd_cheats(message: Message):
+    """/cheats — раздел читов; /cheats <слова> — сразу поиск."""
+    save_user_profile(message.from_user, message.chat.id)
+    if _cheat_is_private(message):
+        set_pending_action(message.chat.id, "")
+    parts = (message.text or "").split(maxsplit=1)
+    query = parts[1].strip() if len(parts) > 1 else ""
+    if query:
+        await _show_cheat_search(message, query)
+        return
+    await _show_cheats_home(message)
+
+
+@dp.message(BotCommandFilter("addcheat"))
+async def cmd_add_cheat(message: Message):
+    """Быстрое добавление одной строкой: /addcheat Название | содержимое.
+
+    Команда не публикуется в меню и работает только у ID из ADMIN_IDS.
+    """
+    if not _cheat_is_private(message):
+        return
+    if not is_cheat_moderator(_cheat_actor_id(message)):
+        await message.answer("Команда недоступна")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    submission = parse_cheat_inline(parts[1] if len(parts) > 1 else "")
+    error = submission.error or cheat_submission_error(submission)
+    if error:
+        await message.answer(error)
+        return
+    cheat_id = create_cheat(
+        title=submission.title,
+        content=submission.content,
+        keywords=extract_cheat_keywords(
+            submission.title, submission.content, submission.keywords
+        ),
+        status="approved",
+    )
+    await _show_cheat(message, get_cheat(cheat_id), None, back="home",
+                      page=0, header="<b>Чит опубликован</b>")
+
+
+@dp.callback_query(F.data == "cheats")
+async def cb_cheats(callback: CallbackQuery):
+    await _cheat_answer(callback)
+    if _cheat_is_private(callback):
+        set_pending_action(callback.message.chat.id, "")
+    await _show_cheats_home(callback)
+
+
+@dp.callback_query(F.data == "cheat:noop")
+async def cb_cheat_noop(callback: CallbackQuery):
+    await _cheat_answer(callback)
+
+
+@dp.callback_query(F.data == "cheat:cancel")
+async def cb_cheat_cancel(callback: CallbackQuery):
+    if _cheat_is_private(callback):
+        set_pending_action(callback.message.chat.id, "")
+        clear_cheat_draft(callback.message.chat.id)
+    await _cheat_answer(callback, "Отменено")
+    await _show_cheats_home(callback)
+
+
+@dp.callback_query(F.data.startswith("cheat:list:"))
+async def cb_cheat_list(callback: CallbackQuery):
+    await _cheat_answer(callback)
+    await _show_cheat_list(callback, _cheat_callback_int(callback.data, 2))
+
+
+@dp.callback_query(F.data == "cheat:search")
+async def cb_cheat_search(callback: CallbackQuery):
+    if not _cheat_is_private(callback):
+        await _cheat_answer(callback,
+                            "В групповом чате используйте /cheats <запрос>",
+                            alert=True)
+        return
+    set_pending_action(callback.message.chat.id, "cheat_search")
+    await _cheat_answer(callback)
+    await _send_text(
+        callback,
+        "<b>Поиск читов</b>\nОтправьте ключевые слова: например, "
+        "«математика» или «Иванов экзамен».",
+        _cheat_cancel_keyboard(),
+    )
+
+
+@dp.callback_query(F.data.startswith("cheat:srch:"))
+async def cb_cheat_search_results(callback: CallbackQuery):
+    query = load_cheat_search(callback.message.chat.id)
+    await _cheat_answer(callback)
+    if not query:
+        await _show_cheats_home(callback)
+        return
+    await _show_cheat_search(callback, query,
+                             _cheat_callback_int(callback.data, 2), save=False)
+
+
+@dp.callback_query(F.data.startswith("cheat:open:"))
+async def cb_cheat_open(callback: CallbackQuery):
+    parts = (callback.data or "").split(":")
+    try:
+        cheat_id = int(parts[2])
+    except (IndexError, ValueError):
+        await _cheat_answer(callback, "Чит не найден", alert=True)
+        return
+    cheat = get_cheat(cheat_id)
+    if not cheat or cheat["status"] != "approved":
+        await _cheat_answer(callback, "Чит не найден", alert=True)
+        return
+    await _cheat_answer(callback)
+    folder = (get_cheat_folder(cheat["folder_id"], statuses=("approved",))
+              if cheat["folder_id"] else None)
+    await _show_cheat(callback, cheat, folder,
+                      back=parts[3] if len(parts) > 3 else "list",
+                      page=_cheat_callback_int(callback.data, 4))
+
+
+@dp.callback_query(F.data.startswith("cheat:folders:"))
+async def cb_cheat_folders(callback: CallbackQuery):
+    await _cheat_answer(callback)
+    await _show_cheat_folders(callback, _cheat_callback_int(callback.data, 2))
+
+
+@dp.callback_query(F.data == "cheat:my")
+async def cb_cheat_my_folders(callback: CallbackQuery):
+    await _cheat_answer(callback)
+    await _show_cheat_folders(callback, 0, only_mine=True)
+
+
+@dp.callback_query(F.data.startswith("cheat:folder:"))
+async def cb_cheat_folder(callback: CallbackQuery):
+    folder_id = _cheat_callback_int(callback.data, 2, default=-1)
+    folder = get_cheat_folder(folder_id, statuses=("approved",))
+    if not folder:
+        await _cheat_answer(callback, "Папка не найдена", alert=True)
+        return
+    await _cheat_answer(callback)
+    await _show_cheat_folder(callback, folder,
+                             _cheat_callback_int(callback.data, 3))
+
+
+@dp.callback_query(F.data.startswith("cheat:sub:"))
+async def cb_cheat_subscribe(callback: CallbackQuery):
+    parts = (callback.data or "").split(":")
+    try:
+        folder_id, enabled = int(parts[2]), bool(int(parts[3]))
+    except (IndexError, ValueError):
+        await _cheat_answer(callback, "Папка не найдена", alert=True)
+        return
+    folder = get_cheat_folder(folder_id, statuses=("approved",))
+    if not folder:
+        await _cheat_answer(callback, "Папка не найдена", alert=True)
+        return
+    if not await _callback_can_manage(callback):
+        await _cheat_answer(callback,
+                            "Подписку чата изменяет администратор чата",
+                            alert=True)
+        return
+    subscribe_cheat_folder(callback.message.chat.id, folder_id, enabled)
+    await _cheat_answer(callback,
+                        "Подписка оформлена" if enabled else "Подписка отменена")
+    await _show_cheat_folder(callback, folder, 0)
+
+
+@dp.callback_query(F.data == "cheat:new")
+async def cb_cheat_new(callback: CallbackQuery):
+    if not _cheat_is_private(callback):
+        await _cheat_answer(callback,
+                            "Предложить чит можно только в личных сообщениях",
+                            alert=True)
+        return
+    await _cheat_answer(callback)
+    await _show_cheat_folder_picker(
+        callback, 0, pick_prefix="cheat:newpick:", page_prefix="cheat:newf:",
+        title="Предложить чит",
+    )
+
+
+@dp.callback_query(F.data.startswith("cheat:newf:"))
+async def cb_cheat_new_page(callback: CallbackQuery):
+    await _cheat_answer(callback)
+    await _show_cheat_folder_picker(
+        callback, _cheat_callback_int(callback.data, 2),
+        pick_prefix="cheat:newpick:", page_prefix="cheat:newf:",
+        title="Предложить чит",
+    )
+
+
+@dp.callback_query(F.data.startswith("cheat:newpick:"))
+async def cb_cheat_new_pick(callback: CallbackQuery):
+    await _cheat_pick_folder(callback, moderator=False)
+
+
+@dp.callback_query(F.data == "cheat:folder_new")
+async def cb_cheat_folder_new(callback: CallbackQuery):
+    if not _cheat_is_private(callback):
+        await _cheat_answer(callback,
+                            "Предложить папку можно только в личных сообщениях",
+                            alert=True)
+        return
+    await _cheat_answer(callback)
+    await _send_text(
+        callback,
+        "<b>Предложить папку</b>\nПапка объединяет читы по преподавателю "
+        "или по теме. На неё можно подписаться.",
+        _cheat_folder_kind_keyboard(moderator=False),
+    )
+
+
+@dp.callback_query(F.data.startswith("cheat:folder_kind:"))
+async def cb_cheat_folder_kind(callback: CallbackQuery):
+    kind = (callback.data or "").split(":")[2:3]
+    if not kind or kind[0] not in CHEAT_KINDS or not _cheat_is_private(callback):
+        await _cheat_answer(callback, "Некорректный тип папки", alert=True)
+        return
+    await _cheat_answer(callback)
+    await _start_folder_submit(callback, kind[0], moderator=False)
+
+
+@dp.callback_query(F.data.startswith("cheat:staff:"))
+async def cb_cheat_staff_pick(callback: CallbackQuery):
+    """Выбор преподавателя для папки, когда фамилия подошла нескольким."""
+    if not _cheat_is_private(callback):
+        await _cheat_answer(callback, "Недоступно", alert=True)
+        return
+    chat_id = callback.message.chat.id
+    draft = load_cheat_draft(chat_id)
+    staff_id = _cheat_callback_int(callback.data, 2, default=-1)
+    member = STAFF_BY_ID.get(staff_id) if staff_id > 0 else None
+    if not draft or staff_id < 0 or (staff_id > 0 and member is None):
+        clear_cheat_draft(chat_id)
+        await _cheat_answer(callback, "Заявка не найдена", alert=True)
+        await _show_cheats_home(callback)
+        return
+    await _cheat_answer(callback)
+    await _create_cheat_folder(
+        callback,
+        title=member.full_name if member else draft.get("title", ""),
+        kind=draft.get("kind", CHEAT_KIND_TEACHER),
+        description=draft.get("description", ""),
+        staff_id=member.staff_id if member else None,
+    )
+
+
+async def _cheat_pick_folder(callback: CallbackQuery, *,
+                             moderator: bool) -> None:
+    if not _cheat_is_private(callback):
+        await _cheat_answer(callback,
+                            "Отправлять читы можно только в личных сообщениях",
+                            alert=True)
+        return
+    folder_id = _cheat_callback_int(callback.data, 2, default=-1)
+    folder = (get_cheat_folder(folder_id, statuses=("approved",))
+              if folder_id > 0 else None)
+    if folder_id < 0 or (folder_id > 0 and not folder):
+        await _cheat_answer(callback, "Папка не найдена", alert=True)
+        return
+    await _cheat_answer(callback)
+    await _start_cheat_submit(callback, folder, moderator=moderator)
+
+
+@dp.callback_query(F.data.startswith("cheat:panel"))
+async def cb_cheat_panel(callback: CallbackQuery):
+    if not is_cheat_moderator(_cheat_actor_id(callback)):
+        await _cheat_answer(callback, "Недоступно", alert=True)
+        return
+    if not _cheat_is_private(callback):
+        await _cheat_answer(callback,
+                            "Управление доступно в личных сообщениях",
+                            alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    section = parts[2] if len(parts) > 2 else ""
+    await _cheat_answer(callback)
+    if section == "queue":
+        await _show_cheat_queue(callback)
+    elif section == "add":
+        await _show_cheat_folder_picker(
+            callback, 0, pick_prefix="cheat:addpick:", page_prefix="cheat:addf:",
+            title="Добавить чит",
+        )
+    elif section == "folder":
+        await _send_text(
+            callback,
+            "<b>Создать папку</b>\nПапка объединяет читы по преподавателю "
+            "или по теме.",
+            _cheat_folder_kind_keyboard(moderator=True),
+        )
+    elif section == "kind" and len(parts) > 3 and parts[3] in CHEAT_KINDS:
+        await _start_folder_submit(callback, parts[3], moderator=True)
+    else:
+        await _show_cheat_panel(callback)
+
+
+@dp.callback_query(F.data.startswith("cheat:addf:"))
+async def cb_cheat_add_page(callback: CallbackQuery):
+    if (not is_cheat_moderator(_cheat_actor_id(callback))
+            or not _cheat_is_private(callback)):
+        await _cheat_answer(callback, "Недоступно", alert=True)
+        return
+    await _cheat_answer(callback)
+    await _show_cheat_folder_picker(
+        callback, _cheat_callback_int(callback.data, 2),
+        pick_prefix="cheat:addpick:", page_prefix="cheat:addf:",
+        title="Добавить чит",
+    )
+
+
+@dp.callback_query(F.data.startswith("cheat:addpick:"))
+async def cb_cheat_add_pick(callback: CallbackQuery):
+    if not is_cheat_moderator(_cheat_actor_id(callback)):
+        await _cheat_answer(callback, "Недоступно", alert=True)
+        return
+    await _cheat_pick_folder(callback, moderator=True)
+
+
+@dp.callback_query(F.data.startswith("cheat:mod:"))
+async def cb_cheat_moderation(callback: CallbackQuery):
+    if not is_cheat_moderator(_cheat_actor_id(callback)):
+        await _cheat_answer(callback, "Недоступно", alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    try:
+        kind, item_id = parts[2], int(parts[3])
+    except (IndexError, ValueError):
+        await _cheat_answer(callback, "Некорректная заявка", alert=True)
+        return
+    decision = parts[4] if len(parts) > 4 else ""
+    if kind not in ("c", "f") or decision not in ("", "ok", "no"):
+        await _cheat_answer(callback, "Некорректная заявка", alert=True)
+        return
+
+    if not decision:
+        item = get_cheat(item_id) if kind == "c" else get_cheat_folder(item_id)
+        if not item or item["status"] != "pending":
+            await _cheat_answer(callback, "Заявка уже обработана", alert=True)
+            return
+        await _cheat_answer(callback)
+        if kind == "c":
+            await _show_pending_cheat(callback, item)
+        else:
+            await _show_pending_folder(callback, item)
+        return
+
+    approve = decision == "ok"
+    bot = _cheat_bot(callback)
+    item = await (_decide_cheat(bot, item_id, approve) if kind == "c"
+                  else _decide_cheat_folder(bot, item_id, approve))
+    if item is None:
+        await _cheat_answer(callback, "Заявка уже обработана", alert=True)
+        return
+    await _cheat_answer(callback, "Опубликовано" if approve else "Отклонено")
+    await _cheat_drop_keyboard(callback)
+    await _show_cheat_queue(callback)
+
+
+@dp.callback_query(F.data.startswith("cheat:del:"))
+async def cb_cheat_delete(callback: CallbackQuery):
+    if not is_cheat_moderator(_cheat_actor_id(callback)):
+        await _cheat_answer(callback, "Недоступно", alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    try:
+        kind, item_id = parts[2], int(parts[3])
+    except (IndexError, ValueError):
+        await _cheat_answer(callback, "Некорректный запрос", alert=True)
+        return
+    confirmed = len(parts) > 4 and parts[4] == "yes"
+    if kind == "c":
+        item = get_cheat(item_id)
+        if not item or item["status"] == "deleted":
+            await _cheat_answer(callback, "Чит не найден", alert=True)
+            return
+        title = f"<b>Удалить чит?</b>\n\n{html.escape(item['title'])}"
+    elif kind == "f":
+        item = get_cheat_folder(item_id)
+        if not item or item["status"] == "deleted":
+            await _cheat_answer(callback, "Папка не найдена", alert=True)
+            return
+        title = (f"<b>Удалить папку?</b>\n\n{html.escape(item['title'])}\n\n"
+                 "Читы из папки останутся в общем списке.")
+    else:
+        await _cheat_answer(callback, "Некорректный запрос", alert=True)
+        return
+
+    if not confirmed:
+        await _cheat_answer(callback)
+        await _send_text(callback, title, InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Да, удалить",
+                                 callback_data=f"cheat:del:{kind}:{item_id}:yes"),
+            InlineKeyboardButton(text="Отмена", callback_data="cheats"),
+        ]]))
+        return
+
+    if kind == "c":
+        update_cheat_status(item_id, "deleted")
+        await _cheat_answer(callback, "Чит удалён")
+        await _show_cheat_list(callback, 0)
+    else:
+        delete_cheat_folder(item_id)
+        await _cheat_answer(callback, "Папка удалена")
+        await _show_cheat_folders(callback, 0)
+
+
+# ============================================================
 # ТЕКСТОВАЯ КОМАНДА «РАСПИСАНИЕ»
 # ============================================================
 
@@ -9309,7 +11741,11 @@ async def cb_broadcast_cancel(callback: CallbackQuery):
 
 @dp.message(F.chat.type == "private", ~F.text)
 async def on_broadcast_media(message: Message):
-    if get_user_settings(message.chat.id).get("pending_action") == "broadcast_compose":
+    pending = get_user_settings(message.chat.id).get("pending_action", "")
+    if pending.startswith("cheat_submit:"):
+        await _accept_cheat_submission(message, pending)
+        return
+    if pending == "broadcast_compose":
         await _accept_broadcast_content(message)
 
 
@@ -9325,6 +11761,9 @@ async def cmd_text_schedule(message: Message):
     pending = settings.get("pending_action", "")
     if pending == "broadcast_compose":
         await _accept_broadcast_content(message)
+        return
+    # Режимы ожидания раздела читов: поиск, отправка чита, заявка на папку.
+    if await _handle_cheat_pending(message, pending):
         return
     if pending == "date":
         set_pending_action(message.chat.id, "")
@@ -9348,6 +11787,15 @@ async def cmd_text_schedule(message: Message):
         return
 
     raw_text = message.text or ""
+
+    # «читы» и «читы <слова>» — раздел и поиск без слэша.
+    is_cheats, cheat_query = parse_cheats_text(raw_text)
+    if is_cheats:
+        if cheat_query:
+            await _show_cheat_search(message, cheat_query)
+        else:
+            await _show_cheats_home(message)
+        return
 
     # «топ» и «график» — текстовые команды без слэша.
     if parse_top_text(raw_text):
@@ -9407,7 +11855,8 @@ async def on_chat_member_update(event: ChatMemberUpdated):
             "/groups — выбрать группу\n"
             "/today и /schedule — расписание\n"
             "/subscribe — уведомления об изменениях\n"
-            "/teacher — расписание преподавателя\n\n"
+            "/teacher — расписание преподавателя\n"
+            "/cheats — читы: поиск, папки, подписки\n\n"
             "Настройки группового чата изменяет администратор.",
         )
     elif new_status in ("left", "kicked"):
@@ -9444,8 +11893,8 @@ async def cb_groups_noop(callback: CallbackQuery):
 async def cb_groups(callback: CallbackQuery):
     await callback.answer()
     has_group = _selected_group_id(callback) is not None
-    await _send_text(
-        callback,
+    await _send_menu(
+        callback, "groups",
         "<b>Выбор группы</b>\nШаг 1 из 3 · Выберите курс:",
         group_course_keyboard(include_menu=has_group),
     )
@@ -9459,6 +11908,7 @@ async def cb_groups_courses(callback: CallbackQuery):
         callback,
         "<b>Выбор группы</b>\nШаг 1 из 3 · Выберите курс:",
         group_course_keyboard(include_menu=has_group),
+        scene="groups",
     )
 
 
@@ -9477,6 +11927,7 @@ async def cb_groups_course(callback: CallbackQuery):
         callback,
         f"<b>Выбор группы · {course} курс</b>\nШаг 2 из 3 · Выберите специальность:",
         group_specialty_keyboard(course),
+        scene="groups",
     )
 
 
@@ -9497,6 +11948,7 @@ async def cb_groups_spec(callback: CallbackQuery):
         f"<b>Выбор группы · {course} курс · {html.escape(specialty)}</b>\n"
         "Шаг 3 из 3 · Выберите группу:",
         group_list_keyboard(course, specialty, page=page),
+        scene="groups",
     )
 
 
@@ -9546,7 +11998,7 @@ async def cb_group_set(callback: CallbackQuery):
             "Он выполняется один раз для этой группы. "
             "Дальше данные обновляются автоматически, запросы будут примерно в 10 раз быстрее."
         )
-    await callback.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+    await _send_menu(callback, "groups", text, InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Сегодня", callback_data="today"),
          InlineKeyboardButton(text="Завтра", callback_data="schedule")],
         [InlineKeyboardButton(text="О группе", callback_data="groupinfo"),
@@ -9570,16 +12022,16 @@ async def cb_menu(callback: CallbackQuery):
     chat_id = callback.message.chat.id
     group_id = _selected_group_id(callback)
     if group_id is None:
-        await _send_text(
-            callback,
+        await _send_menu(
+            callback, "menu",
             f"{premium_title(BOT_NAME)}\nГруппа: <i>не выбрана</i>\n\n"
             "Для просмотра расписания выберите группу или найдите преподавателя.",
             main_keyboard(_is_subscribed(chat_id), has_group=False),
         )
         return
     group = get_group(group_id)
-    await _send_text(
-        callback,
+    await _send_menu(
+        callback, "menu",
         f"{premium_title(BOT_NAME)}\nГруппа: <b>{html.escape(group.name)}</b>",
         main_keyboard(_is_subscribed(chat_id), has_group=True),
     )
@@ -9594,8 +12046,8 @@ async def cb_notifications(callback: CallbackQuery):
         member = STAFF_BY_ID.get(staff_id)
         text = f"<b>Уведомления</b>\nПреподаватель: {member.full_name if member else staff_id}"
         await callback.answer()
-        await _send_text(callback, text,
-                                 notification_keyboard(enabled, staff_id))
+        await _send_menu(callback, "notifications", text,
+                         notification_keyboard(enabled, staff_id))
         return
 
     group_id = settings.get("group_id")
@@ -9610,8 +12062,8 @@ async def cb_notifications(callback: CallbackQuery):
     enabled = _is_subscribed(callback.message.chat.id)
     text = f"<b>Уведомления</b>\nГруппа: {get_group(group_id).name}\nНовое и изменённое расписание."
     await callback.answer()
-    await _send_text(callback, text,
-                             notification_keyboard(enabled, None))
+    await _send_menu(callback, "notifications", text,
+                     notification_keyboard(enabled, None))
 
 
 @dp.callback_query(F.data == "teacher")
@@ -9619,8 +12071,9 @@ async def cb_teacher(callback: CallbackQuery):
     save_user_profile(callback.from_user, callback.message.chat.id)
     set_pending_action(callback.message.chat.id, "teacher_search")
     await callback.answer()
-    await _send_text(
-        callback, "<b>Расписание преподавателя</b>\nОтправьте фамилию или ФИО."
+    await _send_menu(
+        callback, "teachers",
+        "<b>Расписание преподавателя</b>\nОтправьте фамилию или ФИО.",
     )
 
 
@@ -9721,14 +12174,14 @@ async def cb_subscribe(callback: CallbackQuery):
     if subscribe_user(
         chat.id, chat_type=chat.type, title=chat.title or "", group_id=group_id
     ):
-        await _send_text(
-            callback,
+        await _send_menu(
+            callback, "notifications",
             f"<b>Уведомления включены</b>\nГруппа: {get_group(group_id).name}",
         )
     else:
-        await _send_text(
-            callback,
-            f"Уведомления уже включены\nГруппа: {get_group(group_id).name}",
+        await _send_menu(
+            callback, "notifications",
+            f"<b>Уведомления уже включены</b>\nГруппа: {get_group(group_id).name}",
         )
 
 
@@ -9739,9 +12192,11 @@ async def cb_unsubscribe(callback: CallbackQuery):
         return
     await callback.answer()
     if unsubscribe_user(callback.message.chat.id):
-        await _send_text(callback, "<b>Уведомления отключены</b>")
+        await _send_menu(callback, "notifications",
+                         "<b>Уведомления отключены</b>")
     else:
-        await _send_text(callback, "Этот чат не был подписан.")
+        await _send_menu(callback, "notifications",
+                         "Этот чат не был подписан.")
 
 
 @dp.callback_query(F.data == "status")
@@ -9789,13 +12244,16 @@ async def cb_date(callback: CallbackQuery):
 @dp.callback_query(F.data == "help")
 async def cb_help(callback: CallbackQuery):
     await callback.answer()
-    await _send_text(
-        callback,
+    await _send_menu(
+        callback, "help",
         "<b>Помощь</b>\n\n"
         "Основные действия доступны кнопками главного меню.\n"
         "«Выбрать / Сменить группу» — пошаговый выбор: курс → специальность → группа.\n"
-        "«Преподаватели» — поиск по фамилии и отдельные уведомления.\n\n"
-        "Команды: /today, /schedule, /date, /groups, /teacher, /subscribe, /status.",
+        "«Преподаватели» — поиск по фамилии и отдельные уведомления.\n"
+        "«Читы» — поиск по ключевым словам, папки по преподавателям и "
+        "темам, подписки на новые читы.\n\n"
+        "Команды: /today, /schedule, /date, /groups, /teacher, /cheats, "
+        "/subscribe, /status.",
     )
 
 
@@ -9891,13 +12349,13 @@ def birthday_message(people: list[BirthdayPerson]) -> str:
         return ""
     if len(people) == 1:
         return (
-            "🎉 Сегодня день рождения!\n"
-            f"Поздравляем {people[0].name}! 🎂\n"
-            "Желаем отличного настроения, успехов в учёбе и всего самого лучшего! 🥳"
+            "<b>Сегодня день рождения!</b>\n"
+            f"Поздравляем {html.escape(people[0].name)}!\n"
+            "Желаем отличного настроения, успехов в учёбе и всего самого лучшего!"
         )
-    lines = ["🎉 Сегодня день рождения!", "Сегодня поздравляем:"]
-    lines.extend(f"🎂 {person.name}" for person in people)
-    lines.append("С днём рождения! Желаем отличного настроения, успехов и всего самого лучшего! 🥳")
+    lines = ["<b>Сегодня день рождения!</b>", "Сегодня поздравляем:"]
+    lines.extend(f"• {html.escape(person.name)}" for person in people)
+    lines.append("С днём рождения! Желаем отличного настроения, успехов и всего самого лучшего!")
     return "\n".join(lines)
 
 
@@ -10104,7 +12562,7 @@ def _format_change_text(change) -> str:
             if clean_text(new.get("groups")) else ""
         )
         return (
-            f"🟢 <b>Добавлено:</b> {label}\n"
+            f"<b>+ Добавлено:</b> {label}\n"
             f"{display_subject_text(new.get('subject'))}"
             + (
                 f", {clean_text(new.get('room') or '—')}"
@@ -10120,7 +12578,7 @@ def _format_change_text(change) -> str:
             if clean_text(old.get("groups")) else ""
         )
         return (
-            f"🔴 <b>Удалено:</b> {label}\n"
+            f"<b>− Удалено:</b> {label}\n"
             f"{display_subject_text(old.get('subject'))}"
             + (
                 f", {clean_text(old.get('room') or '—')}"
@@ -10130,7 +12588,7 @@ def _format_change_text(change) -> str:
             + extra
         )
 
-    lines = [f"🟡 <b>Изменено:</b> {label}"]
+    lines = [f"<b>≠ Изменено:</b> {label}"]
     for detail in change.details[:8]:
         field_label = detail.get("label") or detail.get("field", "")
         old_val = clean_text(detail.get("old", ""))
@@ -10171,7 +12629,7 @@ def _notification_caption(
 ) -> str:
     """Подпись уведомления — всегда с явным указанием дня.
 
-    Пример: «📅 Сегодня, 6 сентября 2026» или «📅 Завтра, 7 сентября 2026».
+    Пример: «Сегодня, 6 сентября 2026» или «Завтра, 7 сентября 2026».
     """
     label = day_label_for(day)
     if label in ("Сегодня", "Завтра"):
@@ -10617,6 +13075,7 @@ COMMANDS = [
     BotCommand(command="status", description="Статус подписки"),
     BotCommand(command="top", description="Топ преподавателей группы"),
     BotCommand(command="graph", description="График нагрузки"),
+    BotCommand(command="cheats", description="Читы: поиск, папки, подписки"),
     BotCommand(command="help", description="Помощь"),
 ]
 
@@ -10649,6 +13108,11 @@ async def main() -> None:
             "или окружение."
         )
         return
+
+    if not ADMIN_IDS:
+        logger.warning(
+            "ADMIN_IDS не задан: проверка заявок на читы и рассылку недоступна."
+        )
 
     await refresh_group_catalog()
 
