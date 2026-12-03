@@ -7,20 +7,22 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
 W, H = 1280, 720
-CREAM = (254, 241, 215)
-CREAM_LIGHT = (255, 249, 238)
-CREAM_DEEP = (251, 232, 200)
-RED = (180, 51, 37)
-RED_DARK = (143, 40, 28)
-GREEN = (47, 107, 62)
-GREEN_DARK = (31, 77, 46)
-GOLD = (217, 164, 65)
-GOLD_LIGHT = (253, 226, 167)
-TAN = (217, 196, 165)
-TAN_DARK = (201, 176, 138)
-INK = (43, 33, 28)
-WHITE = (255, 255, 255)
-BROWN = (139, 94, 60)
+# Палитра снята с референса (логотип в колпаке Санты, котики, гирлянда,
+# подарки) — та же, что в bot.py (S_*/COL_*) и menu_art.py.
+CREAM = (254, 242, 213)
+CREAM_LIGHT = (255, 245, 225)
+CREAM_DEEP = (250, 234, 205)
+RED = (181, 51, 36)
+RED_DARK = (155, 48, 35)
+GREEN = (91, 92, 62)
+GREEN_DARK = (61, 60, 43)
+GOLD = (192, 136, 71)
+GOLD_LIGHT = (253, 226, 165)
+TAN = (203, 165, 137)
+TAN_DARK = (194, 154, 124)
+INK = (62, 53, 36)
+WHITE = (254, 243, 219)
+BROWN = (147, 82, 49)
 
 ROOT = Path(__file__).resolve().parent.parent
 LOGO = ROOT / "assets" / "logo" / "logo-red.png"

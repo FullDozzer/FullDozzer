@@ -94,10 +94,10 @@ class TestNewYearPalette(unittest.TestCase):
                  and HEX.match(getattr(bot, name))]
         self.assertGreater(len(names), 25)
         # фирменный красный и кремовый фон — как на новогоднем референсе
-        self.assertEqual(bot.S_PURPLE, "#B43325")
-        self.assertEqual(bot.COL_ACCENT, "#B43325")
-        self.assertEqual(bot.S_BG, "#FEF1D7")
-        self.assertEqual(bot.COL_BG, "#FEF1D7")
+        self.assertEqual(bot.S_PURPLE, "#B53324")
+        self.assertEqual(bot.COL_ACCENT, "#B53324")
+        self.assertEqual(bot.S_BG, "#FEF2D5")
+        self.assertEqual(bot.COL_BG, "#FEF2D5")
         # все цвета палитры — из новогодней гаммы: холодных серых
         # (r == g == b, кроме белого) в палитре нет
         for name in names:
