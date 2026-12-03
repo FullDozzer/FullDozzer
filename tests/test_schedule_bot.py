@@ -1685,7 +1685,7 @@ class TestCancelledLessonRendering(unittest.TestCase):
         plan = bot._LAST_RENDER["plan"]
         card = plan["cards"][0]
         box = card["box"]
-        # карточка остаётся белой — без розового блока на всю ширину
+        # карточка остаётся белой — без цветного блока на всю ширину
         self.assertEqual(
             next(op for op in plan["ops"] if op.get("id") == card["owner"] + ":bg")["fill"],
             bot.S_CARD,
