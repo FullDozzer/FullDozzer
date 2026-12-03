@@ -52,6 +52,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+import menu_art
 import schedule_icons
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
@@ -144,7 +145,8 @@ RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "8"))
 RATE_LIMIT_WARNING_COOLDOWN = int(
     os.getenv("RATE_LIMIT_WARNING_COOLDOWN", "30")
 )
-SPAM_WARNING_TEXT = "⚠️ Слишком много запросов подряд.\nПожалуйста, немного подождите."
+SPAM_WARNING_TEXT = ("<b>Слишком много запросов подряд.</b>\n"
+                      "Пожалуйста, немного подождите.")
 
 # Период автоматической проверки (секунды). 5 минут = 300
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))
@@ -4299,9 +4301,8 @@ def top_teachers_text(rankings: list, group_name: str,
         lines.append("Пока нет завершённых занятий: топ появится после первых пар.")
         return "\n".join(lines)
     lines.append("")
-    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     for position, entry in enumerate(rankings, start=1):
-        prefix = medals.get(position, f"{position}.")
+        prefix = f"{position}."
         lines.append(
             f"{prefix} <b>{html.escape(entry.display_name)}</b> — "
             f"{_hours_text(entry.academic_hours)} · "
@@ -4698,20 +4699,23 @@ restore_group_catalog()
 # РЕНДЕР PNG
 # ============================================================
 
-# Палитра (историческая — картинка /status).
-COL_BG = "#F3F5FA"
+# Палитра аналитических картинок (/status, график нагрузки, топ).
+# Монохром: графит на светло-сером, без цветовых акцентов.
+COL_BG = "#F2F2F2"
 COL_WHITE = "#FFFFFF"
-COL_INK = "#14202F"
-COL_MUTED = "#64748B"
-COL_ACCENT = "#4F46E5"
-COL_ACCENT_LIGHT = "#ECECFB"
-COL_GREEN = "#0E9F5F"
-COL_GREEN_LIGHT = "#E5F6ED"
-COL_BORDER = "#E2E7F0"
-COL_WARN = "#B45309"
-COL_WARN_LIGHT = "#FEF3C7"
-COL_RED = "#B91C1C"
-COL_RED_LIGHT = "#FEE2E2"
+COL_INK = "#1D1D1D"
+COL_MUTED = "#6E6E6E"
+COL_ACCENT = "#1D1D1D"
+COL_ACCENT_LIGHT = "#E9E9E9"
+COL_GREEN = "#2B2B2B"
+COL_GREEN_LIGHT = "#ECECEC"
+COL_BORDER = "#E0E0E0"
+COL_WARN = "#5E5E5E"
+COL_WARN_LIGHT = "#EFEFEF"
+COL_RED = "#8C8C8C"
+COL_RED_LIGHT = "#F0F0F0"
+# Тень карточек аналитики (раньше была отдельной константой в коде).
+COL_SHADOW = "#E6E6E6"
 
 SUMMARY_MAX_LINES = 24
 SUMMARY_MAX_CHANGES = 20
@@ -4959,36 +4963,39 @@ def _change_summary_lines(changes: list) -> list:
 import math as _math
 
 # ------------------------------------------------------------
-# ПАЛИТРА: тёплый светлый холст, белые карточки, лавандовый акцент
+# ПАЛИТРА: монохром — светло-серый холст, белые карточки, графит
 # ------------------------------------------------------------
+# Цветовые акценты убраны: статусы различаются контрастом и формой
+# (плотная тёмная плашка «добавлено», светлая «изменено», средне-серая
+# «отменено»), а не оттенком.
 
-S_BG         = "#F7F5F8"   # тёплый почти-белый с лёгкой лавандой
-S_BG_LIGHT   = "#F9F8FB"   # диагональная подложка (светлее фона)
-S_BG_DEEP    = "#EFEAF4"   # диагональная подложка (чуть глубже)
+S_BG         = "#F2F2F2"   # холст: мягкий светло-серый
+S_BG_LIGHT   = "#F8F8F8"   # диагональная подложка (светлее фона)
+S_BG_DEEP    = "#E9E9E9"   # диагональная подложка (чуть глубже)
 S_CARD       = "#FFFFFF"   # карточка пары
-S_INK        = "#1A1A2E"   # основной текст — тёмный navy
-S_MUTED      = "#8B8AA0"   # второстепенный текст
-S_FAINT      = "#A6A4B8"   # самый тихий текст
-S_PURPLE     = "#6E5CE6"   # мягкий лавандовый акцент
-S_PURPLE_D   = "#5C4AD0"   # текст статусов
-S_PURPLE_L   = "#F1EFFB"   # светлая лаванда: круг номера, пилюли
-S_PURPLE_B   = "#E4E0F4"   # граница лавандовых плашек
-S_ROOM_BG    = "#F3F1FB"   # подложка колонки аудитории
-S_ROOM_LINE  = "#E6E2F4"   # тонкая граница колонки аудитории
-S_GREEN      = "#1C9A58"   # только статус «добавлено»
-S_GREEN_D    = "#17864C"
-S_GREEN_M    = "#5F9179"
-S_GREEN_L    = "#E8F6EE"
-S_GREEN_B    = "#D5EFE0"
-S_RED        = "#E15B70"   # тонкий акцент отмены
-S_RED_D      = "#D14E64"   # текст «Занятие отменено»
-S_RED_L      = "#FDECEF"
-S_RED_PILL   = "#FBE7EB"   # фон пилюли «Занятие отменено»
-S_RED_B      = "#F4D5DB"
-S_BORDER     = "#E8E6F0"   # граница карточки
-S_SHADOW     = "#C9C4DC"   # очень мягкая тень
-S_TRACK      = "#E8E6F3"   # дорожка шкалы прогресса
-S_DIVIDER    = "#E3E0EE"   # разделитель колонок подвала
+S_INK        = "#1D1D1D"   # основной текст — графит, как логотип
+S_MUTED      = "#6E6E6E"   # второстепенный текст
+S_FAINT      = "#A8A8A8"   # самый тихий текст
+S_PURPLE     = "#2B2B2B"   # акцент: плотный графит (круг номера, шкала)
+S_PURPLE_D   = "#1D1D1D"   # текст статусов
+S_PURPLE_L   = "#F0F0F0"   # светлая плашка: круг номера, пилюли
+S_PURPLE_B   = "#DADADA"   # граница светлых плашек
+S_ROOM_BG    = "#E9E9E9"   # подложка колонки аудитории
+S_ROOM_LINE  = "#DEDEDE"   # тонкая граница колонки аудитории
+S_GREEN      = "#2B2B2B"   # статус «добавлено»: плотная тёмная плашка
+S_GREEN_D    = "#1D1D1D"
+S_GREEN_M    = "#7A7A7A"
+S_GREEN_L    = "#ECECEC"
+S_GREEN_B    = "#D4D4D4"
+S_RED        = "#9A9A9A"   # акцент отмены: средний серый
+S_RED_D      = "#4F4F4F"   # текст «Занятие отменено»
+S_RED_L      = "#F0F0F0"
+S_RED_PILL   = "#E4E4E4"   # фон пилюли «Занятие отменено»
+S_RED_B      = "#C8C8C8"
+S_BORDER     = "#E0E0E0"   # граница карточки
+S_SHADOW     = "#BEBEBE"   # очень мягкая тень
+S_TRACK      = "#E4E4E4"   # дорожка шкалы прогресса
+S_DIVIDER    = "#DCDCDC"   # разделитель колонок подвала
 
 # ------------------------------------------------------------
 # ХОЛСТ
@@ -5529,6 +5536,22 @@ def _icon_ops(name: str, x: float, y: float, s: float, color: str, *,
     }]
 
 
+def _logo_ops(box, color: str, *, uid: str, owner=None, kind="icon") -> list:
+    """Логотип, вписанный в прямоугольник ``box`` (по высоте, по центру)."""
+    x0, y0, x1, y1 = (float(v) for v in box)
+    height = max(1.0, y1 - y0)
+    width = height * menu_art.logo_aspect()
+    if width > (x1 - x0):
+        width = max(1.0, x1 - x0)
+        height = width / menu_art.logo_aspect()
+    x = x0 + ((x1 - x0) - width) / 2
+    y = y0 + ((y1 - y0) - height) / 2
+    return [{
+        "op": "logo", "box": (x, y, x + width, y + height),
+        "color": color, "kind": kind, "id": uid, "owner": owner,
+    }]
+
+
 def _decor_ops(W: int, H: int) -> list:
     """Едва заметные диагональные подложки фона (как в референсе)."""
     shapes = [
@@ -5558,7 +5581,7 @@ def _pill_ops(m: dict, x: float, y: float, text: str, *, role: str,
     """
     pen = _pen(m[role], weight or _ROLE_WEIGHT.get(role, "regular"))
     pad_x, pad_y = m["pill_pad_x"], m["pill_pad_y"]
-    if icon not in _KNOWN_ICONS:            # «✗» и эмодзи не рисуем
+    if icon not in _KNOWN_ICONS:            # значки и эмодзи не рисуем
         icon = None
     icon_size = m["icon"] * 0.84 if icon else 0.0
     gap = m["gap_icon"] if icon else 0.0
@@ -5587,7 +5610,7 @@ def _pill_ops(m: dict, x: float, y: float, text: str, *, role: str,
 
 def _meta_slot_ops(m: dict, right_x: float, y_center: float, label: str,
                    icon, *, uid: str, owner=None) -> tuple:
-    """Тихая пометка справа в строке времени: «⏱ перемена 15 мин».
+    """Тихая пометка справа в строке времени: «перемена 15 мин».
 
     Возвращает (ops, ширина). Без иконки — просто приглушённый текст.
     """
@@ -5614,7 +5637,7 @@ def _meta_slot_ops(m: dict, right_x: float, y_center: float, label: str,
 
 def _group_row_ops(m: dict, x: float, y: float, w: float, groups: str, *,
                    uid: str, owner=None) -> tuple:
-    """Плашка «🎓 гр. СТ-26» для расписания преподавателя."""
+    """Плашка «гр. СТ-26» для расписания преподавателя."""
     raw = clean_text(groups)
     if not raw or raw in ("—", "-"):
         return [], 0.0
@@ -5703,7 +5726,7 @@ def _group_row_ops(m: dict, x: float, y: float, w: float, groups: str, *,
 def _person_row_ops(m: dict, x: float, y: float, w: float, text: str, *,
                     uid: str, owner=None, fill=S_MUTED,
                     min_size=None) -> tuple:
-    """Строка «👤 преподаватель»: иконка + приглушённый текст."""
+    """Строка «преподаватель»: иконка + приглушённый текст."""
     pen = _pen(m["teacher"], _ROLE_WEIGHT["teacher"])
     icon_size = m["icon"] * 0.92
     gap = m["gap_icon"]
@@ -6244,6 +6267,9 @@ def layout_header(m: dict, schedule, ctx: dict, title: Optional[str],
     y = float(SAFE_AREA)
     right_edge = float(W - SAFE_AREA)
     icon_size = float(max(40, int(round(48 * m["scale"]))))
+    # Плашка логотипа шире иконки: логотип горизонтальный (≈1.5 : 1).
+    badge_h = icon_size * 1.25
+    badge_w = round(badge_h * 1.72)
 
     # --- правая колонка: счётчик занятий, шкала прогресса, «Изучено»
     lesson_count = count_lessons(schedule.lessons)
@@ -6265,17 +6291,16 @@ def layout_header(m: dict, schedule, ctx: dict, title: Optional[str],
     right_w = max(pill_w, progress_w, bar_w)
     right_x = right_edge - right_w
 
-    text_x = x + icon_size + m["gap_badge"]
+    text_x = x + badge_w + m["gap_badge"]
     left_w = max(200.0, right_x - 30 - text_x)
 
-    # --- иконка календаря (Lucide) на лавандовом скруглении
-    ops.append(_rect_op((x, y, x + icon_size, y + icon_size),
-                        icon_size * 0.28, fill=S_PURPLE, kind="icon",
+    # --- логотип на графитовой плашке (вместо иконки календаря)
+    ops.append(_rect_op((x, y, x + badge_w, y + badge_h),
+                        badge_h * 0.28, fill=S_PURPLE, kind="icon",
                         uid="header:icon:bg", owner="header"))
-    glyph = icon_size * 0.52
-    ops += _icon_ops("calendar", x + (icon_size - glyph) / 2,
-                     y + (icon_size - glyph) / 2, glyph, "#FFFFFF",
-                     uid="header:icon", owner="header")
+    pad = badge_h * 0.15
+    ops += _logo_ops((x + pad, y + pad, x + badge_w - pad, y + badge_h - pad),
+                     "#FFFFFF", uid="header:logo", owner="header")
 
     # --- метка, название группы/ФИО, дата
     label_pen = _pen(m["header_label"], "semibold")
@@ -6372,7 +6397,8 @@ def layout_header(m: dict, schedule, ctx: dict, title: Optional[str],
                             uid="header:progress", owner="header"))
         right_bottom = prog_y + prog_pen.line_h()
 
-    return ops, max(label_bottom, date_bottom, right_bottom) + m["gap_header"]
+    return ops, (max(label_bottom, date_bottom, right_bottom, y + badge_h)
+                  + m["gap_header"])
 
 
 def _split_note(raw: str) -> tuple:
@@ -6651,7 +6677,9 @@ def build_specs(schedule, changes: list, ctx: dict) -> list:
         if "removed" in kinds:
             tag, tag_fill, tag_bg = "ОТМЕНА", S_RED_D, S_RED_L
         elif "added" in kinds:
-            tag, tag_fill, tag_bg = "ДОБАВЛЕНО", S_GREEN_D, S_GREEN_L
+            # «добавлено» — единственный статус с плотной тёмной плашкой:
+            # в монохроме его отличает именно контраст, а не оттенок.
+            tag, tag_fill, tag_bg = "ДОБАВЛЕНО", S_CARD, S_GREEN
         elif "changed" in kinds:
             tag, tag_fill, tag_bg = "ИЗМЕНЕНО", S_PURPLE_D, S_PURPLE_L
         spec["tag"], spec["tag_fill"], spec["tag_bg"] = tag, tag_fill, tag_bg
@@ -6923,6 +6951,17 @@ def _draw_svg_icon(canvas: SupersampleCanvas, op: dict) -> None:
     )
 
 
+def _draw_logo(canvas: SupersampleCanvas, op: dict) -> None:
+    """Вклеить логотип. Размер — в пикселях суперсэмпла, чтобы край был резким."""
+    x0, y0, x1, y1 = op["box"]
+    ss = canvas.ss
+    height = max(1, int(round((y1 - y0) * ss)))
+    glyph = menu_art.logo_image(height, op["color"])
+    canvas.image.paste(
+        glyph, (int(round(x0 * ss)), int(round(y0 * ss))), glyph,
+    )
+
+
 def draw_ops(canvas: SupersampleCanvas, ops: list) -> None:
     """Единственное место, которое что-то рисует: только исполняет ops."""
     draw = canvas.draw
@@ -6967,6 +7006,8 @@ def draw_ops(canvas: SupersampleCanvas, ops: list) -> None:
                     draw.text((ox * ss, oy * ss), line, font=font, fill=fill)
         elif kind == "icon":
             _draw_svg_icon(canvas, op)
+        elif kind == "logo":
+            _draw_logo(canvas, op)
         elif kind == "poly":
             draw.polygon([(px * ss, py * ss) for px, py in op["points"]],
                          fill=op["fill"])
@@ -7554,6 +7595,17 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
     return many
 
 
+def _paste_logo(image: Image.Image, x: float, y: float, height: int,
+                color: str = COL_INK) -> None:
+    """Логотип в PIL-рендерах аналитики (шапка картинки)."""
+    logo = menu_art.logo_image(int(height), color)
+    image.paste(logo, (int(round(x)), int(round(y))), logo)
+
+
+def _header_logo_width(height: int) -> int:
+    return int(round(height * menu_art.logo_aspect()))
+
+
 def render_status_image(chat_id: int) -> Path:
     """PNG «Состояние бота» в дизайне картинки расписания.
 
@@ -7740,6 +7792,9 @@ def render_status_image(chat_id: int) -> Path:
         draw.rectangle((0, 0, 14, HEADER_H), fill=COL_ACCENT)
         draw.text((MARGIN + 20, 40), "СОСТОЯНИЕ БОТА",
                   font=font_label, fill=COL_ACCENT)
+        logo_h = 64
+        logo_x = W - MARGIN - _header_logo_width(logo_h)
+        _paste_logo(image, logo_x, 40, logo_h)
 
         big_title = group.name if group is not None else "Группа не выбрана"
         big_font = font_group
@@ -7747,7 +7802,7 @@ def render_status_image(chat_id: int) -> Path:
         chip_pad_x = 26
         chip_w = font_label.getlength(chip_text) + chip_pad_x * 2
         chip_h = 54
-        chip_x = W - MARGIN - chip_w
+        chip_x = logo_x - 28 - chip_w
         title_max_w = (chip_x - 24) - (MARGIN + 20)
         if big_font.getlength(big_title) > title_max_w:
             for size in (64, 56, 48, 44, 40, 36, 32, 28, 24):
@@ -7783,7 +7838,7 @@ def render_status_image(chat_id: int) -> Path:
             draw.rounded_rectangle(
                 (x1 + 6, y + 8, x2 + 6, y + height + 8),
                 radius=30,
-                fill="#E6EAF3",
+                fill=COL_SHADOW,
             )
             draw.rounded_rectangle(
                 (x1, y, x2, y + height),
@@ -7918,9 +7973,12 @@ def render_workload_chart(
     draw.rectangle((0, 0, 14, HEADER_H), fill=COL_ACCENT)
     draw.text((MARGIN + 20, 44), "ГРАФИК НАГРУЗКИ", font=font_label,
               fill=COL_ACCENT)
+    logo_h = 72
+    logo_x = W - MARGIN - _header_logo_width(logo_h)
+    _paste_logo(image, logo_x, 44, logo_h)
     title = group_name or "Группа не выбрана"
     title_font = font_title
-    max_title = W - 2 * MARGIN - 40
+    max_title = W - 2 * MARGIN - 40 - (W - MARGIN - logo_x) - 24
     if title_font.getlength(title) > max_title:
         for size in (46, 42, 38, 34, 30, 26, 22):
             candidate = get_font(size, bold=True)
@@ -7940,7 +7998,7 @@ def render_workload_chart(
     stats_y = HEADER_H + 8
     draw.rounded_rectangle(
         (card_x0 + 6, stats_y + 10, card_x1 + 6, stats_y + STATS_H + 10),
-        radius=28, fill="#E6EAF3",
+        radius=28, fill=COL_SHADOW,
     )
     draw.rounded_rectangle(
         (card_x0, stats_y, card_x1, stats_y + STATS_H),
@@ -7984,7 +8042,7 @@ def render_workload_chart(
     for step in range(rows + 1):
         value = axis_top * step / rows
         y = bars_bottom - (bars_bottom - bars_top) * step / rows
-        draw.line((left, y, right, y), fill="#E8E6F0", width=1)
+        draw.line((left, y, right, y), fill=COL_BORDER, width=1)
         label = _fmt_axis_hours(value)
         label_w = draw.textlength(label, font=font_axis)
         draw.text((left - 16 - label_w, y - _text_h(font_axis) / 2),
@@ -8127,9 +8185,12 @@ def render_top_teachers_image(
     draw.rectangle((0, 0, 14, HEADER_H), fill=COL_ACCENT)
     draw.text((MARGIN + 20, 44), "ТОП ПРЕПОДАВАТЕЛЕЙ",
               font=font_label, fill=COL_ACCENT)
+    logo_h = 72
+    logo_x = W - MARGIN - _header_logo_width(logo_h)
+    _paste_logo(image, logo_x, 44, logo_h)
     title = group_name or "Группа не выбрана"
     title_font = font_title
-    max_title = W - 2 * MARGIN - 40
+    max_title = W - 2 * MARGIN - 40 - (W - MARGIN - logo_x) - 24
     if title_font.getlength(title) > max_title:
         for size in (46, 42, 38, 34, 30, 26, 22):
             candidate = get_font(size, bold=True)
@@ -8166,7 +8227,7 @@ def render_top_teachers_image(
             draw.rounded_rectangle(
                 (row_box[0] + 5, row_box[1] + 8, row_box[2] + 5,
                  row_box[3] + 8),
-                radius=24, fill="#E6EAF3",
+                radius=24, fill=COL_SHADOW,
             )
             draw.rounded_rectangle(
                 row_box, radius=24, fill=COL_WHITE,
@@ -8347,7 +8408,8 @@ def render_announcement_image(username: str = "") -> Path:
 
     # --- вертикальный поток ---
     ICON_BOX = 52
-    BADGE = 92
+    BADGE = 92                               # высота плашки логотипа
+    BADGE_W = round(BADGE * 1.72)            # ширина: логотип горизонтальный
     TOP = M + INNER
     y = TOP + BADGE + 26
     title_y = y
@@ -8380,15 +8442,15 @@ def render_announcement_image(username: str = "") -> Path:
     ops.append(_rect_op((CARD_X0, M, CARD_X1, H - M), 44, S_CARD, S_BORDER,
                         1.0, kind="card", uid="ann:card"))
 
-    # --- шапка: ракета в лавандовой плашке + кикер ---
-    ops.append(_rect_op((LEFT, TOP, LEFT + BADGE, TOP + BADGE), 28,
-                        S_PURPLE_L, S_PURPLE_B, 1.0, kind="icon",
-                        uid="ann:badge"))
-    ops += _icon_ops("rocket", LEFT + (BADGE - 56) / 2,
-                     TOP + (BADGE - 56) / 2, 56, S_PURPLE,
-                     uid="ann:badge:icon")
+    # --- шапка: логотип на графитовой плашке + кикер ---
+    badge_pad = BADGE * 0.2
+    ops.append(_rect_op((LEFT, TOP, LEFT + BADGE_W, TOP + BADGE), 28,
+                        S_PURPLE, kind="icon", uid="ann:badge"))
+    ops += _logo_ops((LEFT + badge_pad, TOP + badge_pad,
+                      LEFT + BADGE_W - badge_pad, TOP + BADGE - badge_pad),
+                     "#FFFFFF", uid="ann:badge:logo")
     kicker_y = TOP + (BADGE - pen_kicker.line_h()) / 2
-    ops.append(_text_op(pen_kicker, (LEFT + BADGE + 26, kicker_y,
+    ops.append(_text_op(pen_kicker, (LEFT + BADGE_W + 26, kicker_y,
                                      RIGHT, kicker_y + pen_kicker.line_h()),
                         f"ИНК · {ANNOUNCE_KICKER}", S_PURPLE, spacing=1.6,
                         uid="ann:kicker"))
@@ -8890,6 +8952,7 @@ def render_group_info_image(group: GroupInfo) -> Path:
 
     rect((52, 52, 1028, 1298), 42, S_CARD)
     text(104, 112, "ИНК · ГРУППА", 25, S_MUTED, True)
+    _paste_logo(image, 976 - _header_logo_width(64), 92, 64, S_INK)
     text(104, 175, group.name, 72, S_INK, True)
     text(104, 280, "Карточка группы", 32, S_MUTED)
     rect((104, 352, 976, 355), 1, S_BORDER)
@@ -8986,6 +9049,57 @@ async def _send_text(destination, text: str, reply_markup=None) -> bool:
         return False
 
 
+# Экраны с картинкой: сцена из assets/menu + подпись на плашке.
+MENU_TITLES = {
+    "menu": "Меню",
+    "groups": "Группы",
+    "teachers": "Преподаватели",
+    "cheats": "Читы",
+    "notifications": "Уведомления",
+    "help": "Помощь",
+    "broadcast": "Рассылка",
+}
+# Лимит подписи к фото в Telegram — 1024 символа; берём с запасом.
+CAPTION_MAX = 1000
+
+
+def menu_card_path(scene: str, title: str = "") -> Path:
+    """JPEG-карточка меню: сцена + плашка с логотипом и названием раздела."""
+    stat = (menu_art.MENU_DIR / menu_art.SCENES[scene]).stat()
+    digest = hashlib.sha256(
+        f"{scene}|{title}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
+    ).hexdigest()[:12]
+    path = IMAGE_DIR / "menu" / f"{scene}_{digest}.jpg"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(menu_art.menu_card_bytes(scene, title))
+    return path
+
+
+async def _send_menu(destination, scene: str, text: str,
+                     reply_markup=None) -> bool:
+    """Экран меню с картинкой: сцена + подпись + кнопки.
+
+    Если подпись длиннее лимита Telegram или картинку не удалось
+    отправить, экран уходит обычным текстом — лучше без картинки, чем
+    обрезанный или потерянный экран.
+    """
+    if len(text) <= CAPTION_MAX:
+        try:
+            photo = menu_card_path(scene, MENU_TITLES.get(scene, ""))
+        except Exception:
+            logger.exception("Не удалось собрать карточку меню «%s»", scene)
+        else:
+            try:
+                if await deliver(destination, photo=photo, caption=text,
+                                 reply_markup=reply_markup,
+                                 edit=_deliver_edits(destination)):
+                    return True
+            except Exception:
+                logger.exception("Ошибка отправки меню «%s»", scene)
+    return await _send_text(destination, text, reply_markup)
+
+
 def _destination_chat_id(destination) -> Optional[int]:
     chat = getattr(destination, "chat", None)
     if chat is not None and getattr(chat, "id", None) is not None:
@@ -9011,8 +9125,7 @@ async def _prompt_group_selection(
     prefix: str = "Сначала выберите группу.",
 ) -> None:
     text = f"<b>{html.escape(prefix)}</b>\n\n<b>Шаг 1 из 3 · Выберите курс:</b>"
-    await deliver(destination, text=text, reply_markup=group_course_keyboard(),
-                  edit=_deliver_edits(destination))
+    await _send_menu(destination, "groups", text, group_course_keyboard())
 
 
 async def _schedule_for_destination(destination, day: date, group_id: int) -> Schedule:
@@ -9322,7 +9435,7 @@ async def _handle_staff_request(destination, request: ScheduleTextRequest) -> No
     if len(matches) > 1:
         await _send_text(
             destination,
-            "👨‍🏫 <b>Выберите преподавателя:</b>",
+            "<b>Выберите преподавателя:</b>",
             staff_choice_keyboard(matches, target_day),
         )
         return
@@ -9497,6 +9610,29 @@ def remember_bot_message(chat_id: Optional[int], message_id: Optional[int],
     history.append((int(message_id), kind, time.time()))
 
 
+# file_id уже загруженных картинок: повторная отправка того же файла
+# (переключение меню) не пересылает байты, а ссылается на Telegram.
+_PHOTO_FILE_IDS: dict = {}
+
+
+def _photo_media(photo: Path):
+    """Медиа для отправки: file_id из кэша или сам файл."""
+    file_id = _PHOTO_FILE_IDS.get(str(photo))
+    return file_id if file_id else FSInputFile(photo)
+
+
+def _remember_photo_file_id(photo: Optional[Path], message) -> None:
+    """Запомнить file_id картинки из ответа Telegram (если он там есть)."""
+    if photo is None or message is None:
+        return
+    sizes = getattr(message, "photo", None)
+    if not sizes:
+        return
+    file_id = getattr(sizes[-1], "file_id", None)
+    if file_id:
+        _PHOTO_FILE_IDS[str(photo)] = file_id
+
+
 async def _edit_message(bot, chat_id: Optional[int], message_id: Optional[int],
                         *, kind: str, text: Optional[str],
                         photo: Optional[Path], caption: str,
@@ -9506,13 +9642,15 @@ async def _edit_message(bot, chat_id: Optional[int], message_id: Optional[int],
         return False
     try:
         if kind == "photo":
-            await bot.edit_message_media(
+            media = InputMediaPhoto(media=_photo_media(photo),
+                                    caption=caption or "")
+            edited = await bot.edit_message_media(
                 chat_id=chat_id,
                 message_id=int(message_id),
-                media=InputMediaPhoto(media=FSInputFile(photo),
-                                      caption=caption or ""),
+                media=media,
                 reply_markup=reply_markup,
             )
+            _remember_photo_file_id(photo, edited)
         else:
             await bot.edit_message_text(
                 chat_id=chat_id,
@@ -9543,9 +9681,10 @@ async def _send_answer(destination, *, text: Optional[str],
         target = _answer_target(destination)
         if photo is not None:
             sent = await target.answer_photo(
-                FSInputFile(photo), caption=caption or "",
+                _photo_media(photo), caption=caption or "",
                 reply_markup=reply_markup,
             )
+            _remember_photo_file_id(photo, sent)
         else:
             sent = await target.answer(text or "", reply_markup=reply_markup)
     except Exception:
@@ -9626,24 +9765,51 @@ async def _edit_or_answer(
     callback: CallbackQuery,
     text: str,
     reply_markup: InlineKeyboardMarkup,
+    scene: Optional[str] = None,
 ) -> None:
     """Экран выбора группы: шаг меняет тот же экран, а не плодит новые.
 
     Правка идёт «мимо» deliver, поэтому сообщение нужно запомнить: иначе
     следующий ответ бота не узнает о нём и оставит висеть в чате.
+    ``scene`` — картинка шага; без неё шаг остаётся текстовым.
     """
     msg = callback.message
-    if getattr(msg, "text", None) and hasattr(msg, "edit_text"):
+    chat_id = _destination_chat_id(callback)
+    message_id = getattr(msg, "message_id", None)
+    if scene is None:
+        if getattr(msg, "text", None) and hasattr(msg, "edit_text"):
+            try:
+                await msg.edit_text(text, reply_markup=reply_markup)
+            except Exception:
+                logger.debug("Не удалось переключить шаг выбора группы",
+                             exc_info=True)
+            else:
+                remember_bot_message(chat_id, message_id, "text")
+                return
+        await _edit_or_send_text(callback, text, reply_markup)
+        return
+
+    try:
+        photo = menu_card_path(scene, MENU_TITLES.get(scene, ""))
+    except Exception:
+        logger.exception("Не удалось собрать карточку меню «%s»", scene)
+        await _edit_or_send_text(callback, text, reply_markup)
+        return
+    if getattr(msg, "photo", None) and hasattr(msg, "edit_media"):
         try:
-            await msg.edit_text(text, reply_markup=reply_markup)
+            edited = await msg.edit_media(
+                InputMediaPhoto(media=_photo_media(photo), caption=text),
+                reply_markup=reply_markup,
+            )
         except Exception:
             logger.debug("Не удалось переключить шаг выбора группы",
                          exc_info=True)
         else:
-            remember_bot_message(_destination_chat_id(callback),
-                                 getattr(msg, "message_id", None), "text")
+            _remember_photo_file_id(photo, edited)
+            remember_bot_message(chat_id, message_id, "photo")
             return
-    await _edit_or_send_text(callback, text, reply_markup)
+    await deliver(callback, photo=photo, caption=text,
+                  reply_markup=reply_markup, edit=True)
 
 
 # ============================================================
@@ -9748,8 +9914,8 @@ async def cmd_start(message: Message):
             if selected_group_id is None
             else ""
         )
-        await _send_text(
-            message,
+        await _send_menu(
+            message, "help",
             (
                 f"{premium_title(BOT_NAME)}\n\n"
                 f"{hint}"
@@ -9772,8 +9938,8 @@ async def cmd_start(message: Message):
         return
 
     if selected_group_id is None:
-        await _send_text(
-            message,
+        await _send_menu(
+            message, "groups",
             (
                 f"{premium_title(BOT_NAME)}\n\n"
                 "Добро пожаловать! Для начала выберите вашу группу.\n\n"
@@ -9784,8 +9950,8 @@ async def cmd_start(message: Message):
         return
 
     group = get_group(selected_group_id)
-    await _send_text(
-        message,
+    await _send_menu(
+        message, "menu",
         (
             f"{premium_title(BOT_NAME)}\n\n"
             f"Группа: <b>{html.escape(group.name)}</b>\n"
@@ -9802,8 +9968,8 @@ async def cmd_start(message: Message):
 async def cmd_groups(message: Message):
     save_user_profile(message.from_user, message.chat.id)
     has_group = get_user_settings(message.chat.id).get("group_id") is not None
-    await _send_text(
-        message,
+    await _send_menu(
+        message, "groups",
         "<b>Выбор группы</b>\nШаг 1 из 3 · Выберите курс:",
         group_course_keyboard(include_menu=has_group),
     )
@@ -9813,7 +9979,8 @@ async def cmd_groups(message: Message):
 async def cmd_teacher(message: Message):
     save_user_profile(message.from_user, message.chat.id)
     set_pending_action(message.chat.id, "teacher_search")
-    await _send_text(message, "<b>Преподаватель</b>\nОтправьте фамилию или ФИО.")
+    await _send_menu(message, "teachers",
+                     "<b>Преподаватель</b>\nОтправьте фамилию или ФИО.")
 
 
 @dp.message(BotCommandFilter("today"))
@@ -10019,7 +10186,11 @@ async def cb_broadcast(callback: CallbackQuery):
     save_user_profile(callback.from_user, callback.message.chat.id)
     set_pending_action(callback.message.chat.id, "broadcast_compose")
     await callback.answer()
-    await callback.message.answer(BROADCAST_RULES + "\n\nОтправьте одно сообщение: текст, фото, видео или документ.")
+    await _send_menu(
+        callback, "broadcast",
+        BROADCAST_RULES
+        + "\n\nОтправьте одно сообщение: текст, фото, видео или документ.",
+    )
 
 
 @dp.callback_query(F.data.startswith("broadcast:type:"))
@@ -10449,7 +10620,8 @@ async def _show_cheats_home(destination) -> None:
     ]
     if mine:
         lines.append(f"Моих подписок: {mine}")
-    await _send_text(destination, "\n".join(lines), _cheat_home_keyboard(
+    await _send_menu(destination, "cheats", "\n".join(lines),
+                     _cheat_home_keyboard(
         moderator=is_cheat_moderator(_cheat_actor_id(destination)),
         private=_cheat_is_private(destination),
         has_subscriptions=bool(mine),
@@ -11721,8 +11893,8 @@ async def cb_groups_noop(callback: CallbackQuery):
 async def cb_groups(callback: CallbackQuery):
     await callback.answer()
     has_group = _selected_group_id(callback) is not None
-    await _send_text(
-        callback,
+    await _send_menu(
+        callback, "groups",
         "<b>Выбор группы</b>\nШаг 1 из 3 · Выберите курс:",
         group_course_keyboard(include_menu=has_group),
     )
@@ -11736,6 +11908,7 @@ async def cb_groups_courses(callback: CallbackQuery):
         callback,
         "<b>Выбор группы</b>\nШаг 1 из 3 · Выберите курс:",
         group_course_keyboard(include_menu=has_group),
+        scene="groups",
     )
 
 
@@ -11754,6 +11927,7 @@ async def cb_groups_course(callback: CallbackQuery):
         callback,
         f"<b>Выбор группы · {course} курс</b>\nШаг 2 из 3 · Выберите специальность:",
         group_specialty_keyboard(course),
+        scene="groups",
     )
 
 
@@ -11774,6 +11948,7 @@ async def cb_groups_spec(callback: CallbackQuery):
         f"<b>Выбор группы · {course} курс · {html.escape(specialty)}</b>\n"
         "Шаг 3 из 3 · Выберите группу:",
         group_list_keyboard(course, specialty, page=page),
+        scene="groups",
     )
 
 
@@ -11823,7 +11998,7 @@ async def cb_group_set(callback: CallbackQuery):
             "Он выполняется один раз для этой группы. "
             "Дальше данные обновляются автоматически, запросы будут примерно в 10 раз быстрее."
         )
-    await callback.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+    await _send_menu(callback, "groups", text, InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Сегодня", callback_data="today"),
          InlineKeyboardButton(text="Завтра", callback_data="schedule")],
         [InlineKeyboardButton(text="О группе", callback_data="groupinfo"),
@@ -11847,16 +12022,16 @@ async def cb_menu(callback: CallbackQuery):
     chat_id = callback.message.chat.id
     group_id = _selected_group_id(callback)
     if group_id is None:
-        await _send_text(
-            callback,
+        await _send_menu(
+            callback, "menu",
             f"{premium_title(BOT_NAME)}\nГруппа: <i>не выбрана</i>\n\n"
             "Для просмотра расписания выберите группу или найдите преподавателя.",
             main_keyboard(_is_subscribed(chat_id), has_group=False),
         )
         return
     group = get_group(group_id)
-    await _send_text(
-        callback,
+    await _send_menu(
+        callback, "menu",
         f"{premium_title(BOT_NAME)}\nГруппа: <b>{html.escape(group.name)}</b>",
         main_keyboard(_is_subscribed(chat_id), has_group=True),
     )
@@ -11871,8 +12046,8 @@ async def cb_notifications(callback: CallbackQuery):
         member = STAFF_BY_ID.get(staff_id)
         text = f"<b>Уведомления</b>\nПреподаватель: {member.full_name if member else staff_id}"
         await callback.answer()
-        await _send_text(callback, text,
-                                 notification_keyboard(enabled, staff_id))
+        await _send_menu(callback, "notifications", text,
+                         notification_keyboard(enabled, staff_id))
         return
 
     group_id = settings.get("group_id")
@@ -11887,8 +12062,8 @@ async def cb_notifications(callback: CallbackQuery):
     enabled = _is_subscribed(callback.message.chat.id)
     text = f"<b>Уведомления</b>\nГруппа: {get_group(group_id).name}\nНовое и изменённое расписание."
     await callback.answer()
-    await _send_text(callback, text,
-                             notification_keyboard(enabled, None))
+    await _send_menu(callback, "notifications", text,
+                     notification_keyboard(enabled, None))
 
 
 @dp.callback_query(F.data == "teacher")
@@ -11896,8 +12071,9 @@ async def cb_teacher(callback: CallbackQuery):
     save_user_profile(callback.from_user, callback.message.chat.id)
     set_pending_action(callback.message.chat.id, "teacher_search")
     await callback.answer()
-    await _send_text(
-        callback, "<b>Расписание преподавателя</b>\nОтправьте фамилию или ФИО."
+    await _send_menu(
+        callback, "teachers",
+        "<b>Расписание преподавателя</b>\nОтправьте фамилию или ФИО.",
     )
 
 
@@ -11998,14 +12174,14 @@ async def cb_subscribe(callback: CallbackQuery):
     if subscribe_user(
         chat.id, chat_type=chat.type, title=chat.title or "", group_id=group_id
     ):
-        await _send_text(
-            callback,
+        await _send_menu(
+            callback, "notifications",
             f"<b>Уведомления включены</b>\nГруппа: {get_group(group_id).name}",
         )
     else:
-        await _send_text(
-            callback,
-            f"Уведомления уже включены\nГруппа: {get_group(group_id).name}",
+        await _send_menu(
+            callback, "notifications",
+            f"<b>Уведомления уже включены</b>\nГруппа: {get_group(group_id).name}",
         )
 
 
@@ -12016,9 +12192,11 @@ async def cb_unsubscribe(callback: CallbackQuery):
         return
     await callback.answer()
     if unsubscribe_user(callback.message.chat.id):
-        await _send_text(callback, "<b>Уведомления отключены</b>")
+        await _send_menu(callback, "notifications",
+                         "<b>Уведомления отключены</b>")
     else:
-        await _send_text(callback, "Этот чат не был подписан.")
+        await _send_menu(callback, "notifications",
+                         "Этот чат не был подписан.")
 
 
 @dp.callback_query(F.data == "status")
@@ -12066,8 +12244,8 @@ async def cb_date(callback: CallbackQuery):
 @dp.callback_query(F.data == "help")
 async def cb_help(callback: CallbackQuery):
     await callback.answer()
-    await _send_text(
-        callback,
+    await _send_menu(
+        callback, "help",
         "<b>Помощь</b>\n\n"
         "Основные действия доступны кнопками главного меню.\n"
         "«Выбрать / Сменить группу» — пошаговый выбор: курс → специальность → группа.\n"
@@ -12171,13 +12349,13 @@ def birthday_message(people: list[BirthdayPerson]) -> str:
         return ""
     if len(people) == 1:
         return (
-            "🎉 Сегодня день рождения!\n"
-            f"Поздравляем {people[0].name}! 🎂\n"
-            "Желаем отличного настроения, успехов в учёбе и всего самого лучшего! 🥳"
+            "<b>Сегодня день рождения!</b>\n"
+            f"Поздравляем {html.escape(people[0].name)}!\n"
+            "Желаем отличного настроения, успехов в учёбе и всего самого лучшего!"
         )
-    lines = ["🎉 Сегодня день рождения!", "Сегодня поздравляем:"]
-    lines.extend(f"🎂 {person.name}" for person in people)
-    lines.append("С днём рождения! Желаем отличного настроения, успехов и всего самого лучшего! 🥳")
+    lines = ["<b>Сегодня день рождения!</b>", "Сегодня поздравляем:"]
+    lines.extend(f"• {html.escape(person.name)}" for person in people)
+    lines.append("С днём рождения! Желаем отличного настроения, успехов и всего самого лучшего!")
     return "\n".join(lines)
 
 
@@ -12384,7 +12562,7 @@ def _format_change_text(change) -> str:
             if clean_text(new.get("groups")) else ""
         )
         return (
-            f"🟢 <b>Добавлено:</b> {label}\n"
+            f"<b>+ Добавлено:</b> {label}\n"
             f"{display_subject_text(new.get('subject'))}"
             + (
                 f", {clean_text(new.get('room') or '—')}"
@@ -12400,7 +12578,7 @@ def _format_change_text(change) -> str:
             if clean_text(old.get("groups")) else ""
         )
         return (
-            f"🔴 <b>Удалено:</b> {label}\n"
+            f"<b>− Удалено:</b> {label}\n"
             f"{display_subject_text(old.get('subject'))}"
             + (
                 f", {clean_text(old.get('room') or '—')}"
@@ -12410,7 +12588,7 @@ def _format_change_text(change) -> str:
             + extra
         )
 
-    lines = [f"🟡 <b>Изменено:</b> {label}"]
+    lines = [f"<b>≠ Изменено:</b> {label}"]
     for detail in change.details[:8]:
         field_label = detail.get("label") or detail.get("field", "")
         old_val = clean_text(detail.get("old", ""))
@@ -12451,7 +12629,7 @@ def _notification_caption(
 ) -> str:
     """Подпись уведомления — всегда с явным указанием дня.
 
-    Пример: «📅 Сегодня, 6 сентября 2026» или «📅 Завтра, 7 сентября 2026».
+    Пример: «Сегодня, 6 сентября 2026» или «Завтра, 7 сентября 2026».
     """
     label = day_label_for(day)
     if label in ("Сегодня", "Завтра"):

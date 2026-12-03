@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot.py .
 COPY staff_directory.py .
 COPY schedule_icons.py .
+COPY menu_art.py .
 COPY fonts ./fonts
 COPY assets ./assets
 
@@ -27,5 +28,9 @@ RUN test -f /app/assets/icons/calendar.svg
 RUN test -f /app/assets/icons/clock.svg
 RUN test -f /app/assets/icons/user.svg
 RUN test -f /app/assets/icons/graduation-cap.svg
+# Фирменная графика: логотип и сцены меню
+RUN test -f /app/assets/logo/logo.png
+RUN test -f /app/assets/menu/menu.jpg
+RUN test -f /app/assets/menu/groups.jpg
 
 CMD ["python", "-u", "bot.py"]
