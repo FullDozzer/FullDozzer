@@ -147,3 +147,20 @@ Before replacing any production image path:
 Decision: PRESERVE PNG designs fully.
 No text-only fallback is authorized for existing image-card features.
 Do not start a broad renderer rewrite until a proof-of-concept establishes a technically supported PNG delivery route and a measured fidelity baseline. If external rendering is required, document hosting, cost, credentials, operational ownership, and failure behavior before implementation.
+
+
+## Follow-up verification: official runtime documentation and renderer inventory
+
+The official Telegram Serverless documentation was checked during this audit:
+- Runtime modules execute in an isolated V8 environment.
+- Runtime imports are limited to the platform SDK and project modules; arbitrary npm packages and filesystem access are unavailable.
+- Outbound HTTP is provided through the SDK `fetch`.
+- Background tasks and cron schedules are available; cron time is UTC and scheduled task runs can be skipped if a previous run is still executing.
+- Telegram Bot API uploads use `InputFile` with `Uint8Array`; the documented photo upload limit is 10 MB per photo.
+- The documentation does not describe a native Canvas API, Pillow-compatible renderer, SVG rasterization facility, or local font loading. Therefore no in-runtime PNG rendering path is currently verified.
+
+A separate renderer inventory is now documented in [PNG_RENDERER_INVENTORY.md](./PNG_RENDERER_INVENTORY.md). It identifies the renderer modules, render functions, photo-send call sites, the JPEG menu-card path, and the proposed authenticated HTTP adapter boundary.
+
+This confirms the recommended next step: preserve the existing Python/Pillow renderer behind a small authenticated HTTP service and prove binary upload from a Serverless test handler before porting the image-producing bot features. The renderer service is a separate hosting component and is not yet deployed or selected with a provider.
+
+Official documentation: https://core.telegram.org/bots/serverless/
