@@ -36,25 +36,26 @@ function Avatar({ initials, tone = "blue", size = "normal" }) {
 
 function App() {
   const [active, setActive] = useState("feed");
+  const [postItems, setPostItems] = useState(posts);
   const [feed, setFeed] = useState("all");
   const [query, setQuery] = useState("");
   const [liked, setLiked] = useState([]);
   const [saved, setSaved] = useState([]);
   const [composerOpen, setComposerOpen] = useState(false);
   const [draft, setDraft] = useState("");
-  const visiblePosts = useMemo(() => posts.filter((post) => {
+  const visiblePosts = useMemo(() => postItems.filter((post) => {
     const matchesQuery = `${post.author} ${post.group} ${post.text}`.toLowerCase().includes(query.toLowerCase());
     const matchesFeed = feed === "all" || post.group !== "Гость";
     const matchesPage = active !== "saved" || saved.includes(post.id);
     return matchesQuery && matchesFeed && matchesPage;
-  }), [query, feed, active, saved]);
+  }), [postItems, query, feed, active, saved]);
 
   function publish() {
     if (!draft.trim()) return;
-    posts.unshift({
+    setPostItems((current) => [{
       id: Date.now(), author: "Вы", group: "Новая публикация", time: "только что",
       initials: "ВЫ", tone: "blue", text: draft.trim(), likes: 0, comments: 0, type: "text",
-    });
+    }, ...current]);
     setDraft("");
     setComposerOpen(false);
   }
