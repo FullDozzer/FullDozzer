@@ -1,4 +1,5 @@
 import { db, EndpointError } from 'sdk';
+import { eq } from 'sdk/db';
 import { profiles } from '../schema.js';
 
 export default async function (input, ctx) {
@@ -13,7 +14,7 @@ export default async function (input, ctx) {
     throw new EndpointError('Укажите имя для профиля.', { code: 'NAME_REQUIRED' });
   }
   if (role === 'student' && !groupName) {
-    throw new EndpointError('Выберите группу или зарегистрируйтесь как гость.', { code: 'GROUP_REQUIRED' });
+    throw new EndpointError('Укажите группу или зарегистрируйтесь как гость.', { code: 'GROUP_REQUIRED' });
   }
 
   await db.insert(profiles).values({
@@ -28,5 +29,7 @@ export default async function (input, ctx) {
     set: { displayName, role, groupName, username: user.username ?? null, photoUrl: user.photo_url ?? null },
   }).run();
 
-  return await db.select().from(profiles).where((await import('sdk/db')).eq(profiles.telegramId, user.id)).get();
+  return await db.select().from(profiles)
+    .where(eq(profiles.telegramId, user.id))
+    .get();
 }
