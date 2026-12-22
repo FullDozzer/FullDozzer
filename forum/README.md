@@ -9,8 +9,8 @@ React + Vite frontend prototype for the college forum, designed to run as a Tele
 - Communities page
 - Profile placeholder
 - Short-video section placeholder
-- Post composer (local demo state)
-- Likes and bookmarks (local demo state)
+- Post composer
+- Likes and bookmarks (demo UI until endpoints are connected)
 - Weekly rating preview
 
 ## Local development
@@ -21,10 +21,17 @@ npm install
 npm run dev
 ```
 
-## Important integration notes
+## Telegram Serverless
 
-This is a frontend prototype. It does not yet authenticate users or persist posts, likes, bookmarks, media, or rating data.
+The project uses the official Telegram Serverless project layout:
 
-The Telegram Serverless backend must be added after confirming the exact Serverless project configuration and endpoint runtime contract. Do not put bot-token secrets in frontend code.
+- `tgcloud.jsonc` serves the Vite `dist/` build as a Mini App.
+- `tgcloud/schema.js` defines the forum's SQLite tables.
+- `tgcloud/endpoints/` contains authenticated Mini App endpoints.
+- The platform supplies the verified Telegram user in `ctx.initData.user`.
 
-The existing aiogram bot remains on its current host. Do not add a second Telegram update consumer or webhook handler to this Mini App project. The forum should use Mini App initialization data for server-side authentication and its own backend endpoints.
+Before deployment, run the Telegram Serverless project setup/login using the CLI access token from BotFather. Build the frontend before pushing; the platform does not run Vite's build for you.
+
+**Important:** this repository already contains an aiogram long-polling bot. The forum project intentionally has no `tgcloud/handlers/` directory and must not add Telegram update handlers. Verify the bot's polling/webhook state in a test deployment before enabling Serverless on the production bot. Do not deploy until the existing bot's update delivery is confirmed unaffected.
+
+The endpoints and schema are an initial backend foundation and still require end-to-end testing against the live Serverless runtime before production use.
