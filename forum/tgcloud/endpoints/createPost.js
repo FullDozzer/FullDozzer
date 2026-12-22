@@ -1,9 +1,13 @@
 import { db, EndpointError } from 'sdk';
+import { eq } from 'sdk/db';
 import { profiles, posts } from '../schema.js';
 
 export default async function (input, ctx) {
   const userId = ctx.initData.user.id;
-  const profile = await db.select().from(profiles).where((await import('sdk/db')).eq(profiles.telegramId, userId)).get();
+  const profile = await db.select().from(profiles)
+    .where(eq(profiles.telegramId, userId))
+    .get();
+
   if (!profile) throw new EndpointError('Сначала создайте профиль.', { code: 'PROFILE_REQUIRED' });
 
   const body = String(input.body ?? '').trim().slice(0, 5000);
