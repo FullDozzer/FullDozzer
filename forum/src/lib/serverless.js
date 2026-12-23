@@ -6,7 +6,14 @@ export function callServerless(endpoint, input = {}) {
 
   return new Promise((resolve, reject) => {
     api.call(endpoint, input, (error, result) => {
-      if (error) reject(error);
+      if (error) {
+        if (typeof error === "string") reject(new Error(error));
+        else if (error instanceof Error) reject(error);
+        else reject({
+          ...error,
+          message: error.message || error.description || "Не удалось связаться с сервером.",
+        });
+      }
       else resolve(result);
     });
   });

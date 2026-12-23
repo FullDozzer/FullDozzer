@@ -201,7 +201,7 @@ class TestMenuScreens(DBTestCase):
         self.assertEqual(len(message.photos), 1)
         photo, caption, markup = message.photos[0]
         self.assertIn("ЭС7-24", caption)
-        self.assertIn("Читы", _button_labels(markup))
+        self.assertNotIn("Читы", _button_labels(markup))
         self.assertIn("menu", Path(str(photo.path)).name)
 
     def test_menu_callback_switches_picture(self):
@@ -230,18 +230,24 @@ class TestMenuScreens(DBTestCase):
         self.assertEqual(len(host.media_edits), 2)
         self.assertIn("1 курс", _button_labels(host.edits[-1][1]))
 
-    def test_cheats_home_and_help_are_pictures(self):
+    def test_cheats_command_redirects_to_forum(self):
         message = RecordingMessage(chat_id=610005, text="/cheats")
         run(bot.cmd_cheats(message))
-        self.assertEqual(len(message.photos), 1)
-        self.assertIn("cheats", Path(str(message.photos[0][0].path)).name)
-        self.assertIn("Поиск по ключевым словам",
-                      _button_labels(message.photos[0][2]))
+        self.assertEqual(len(message.photos), 0)
+        self.assertIn("перенесены", message.answers[-1][0])
+        button = message.answers[-1][1].inline_keyboard[0][0]
+        self.assertEqual(button.url, bot.FORUM_URL)
 
         host = RecordingMessage(chat_id=610005, text=".")
         run(bot.cb_help(RecordingCallback("help", host)))
         self.assertEqual(len(host.photos), 1)
         self.assertIn("help", Path(str(host.photos[0][0].path)).name)
+
+    def test_start_group_deep_link_saves_selected_group(self):
+        message = RecordingMessage(chat_id=610006, text="/start group_508")
+        run(bot.cmd_start(message))
+        self.assertEqual(bot.get_user_settings(610006)["group_id"], 508)
+        self.assertIn("ЭС7-24", message.photos[0][1])
 
     def test_too_long_caption_falls_back_to_text(self):
         message = RecordingMessage(chat_id=610006, text=".")

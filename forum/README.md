@@ -1,19 +1,28 @@
-# College Forum Mini App
+# Mellow Forum
 
-React + Vite frontend prototype for the college forum, designed to run as a Telegram Mini App.
+Mellow Forum — псевдонимный Telegram Mini App на React и Vite с серверной частью Telegram Serverless. Форум и бот расписания остаются отдельными приложениями и базами, но Mini App связывает их переходом в бота и передачей выбранной группы через Telegram deep link.
 
-## Current prototype
+## Возможности
 
-- VK-inspired responsive layout
-- Global news feed and group-feed filter
-- Communities page
-- Profile placeholder
-- Short-video section placeholder
-- Post composer
-- Likes and bookmarks (demo UI until endpoints are connected)
-- Weekly rating preview
+- Общая, персональная и популярная ленты, а также создаваемые авторами тематические разделы.
+- Текстовые публикации до 5000 символов, редактирование и удаление собственных публикаций.
+- Публикации типов «вопрос», «новость», «объявление» и опросы.
+- Хэштеги, поиск загруженной ленты и закрепления контента.
+- Анонимные комментарии и ответы до 3000 символов; удаление собственных комментариев.
+- Реакции, закладки и жалобы с защитой от повторной записи.
+- Псевдонимные профили, уникальные username и настройки приватности.
+- Подписки, запросы на подписку, блокировки и персональная лента.
+- Роли, префиксы, административная очередь жалоб и журнал модерации.
+- Центр уведомлений с счётчиком непрочитанных событий.
+- Выбор учебной группы в профиле и переход в бот расписания с этой группой.
+- Каталог учебных материалов с поиском, разделами и модерацией предложений.
+- FAQ и страница «О Mellow».
 
-## Local development
+Авторы отображаются через псевдонимный профиль: никнейм, username и аватарку. Serverless проверяет Telegram initData; backend переводит Telegram ID во внутренний аккаунт и использует внутренний `user_id` для авторства, реакций, закладок, подписок и жалоб. Публичные ответы endpoints не раскрывают Telegram ID.
+
+Это публичная анонимность между участниками, а не анонимность перед Telegram или серверной платформой. Точные сроки хранения и физическое расположение серверных данных в проекте не подтверждены.
+
+## Локальная разработка
 
 ```bash
 cd forum
@@ -21,17 +30,30 @@ npm install
 npm run dev
 ```
 
-## Telegram Serverless
+Сборка:
 
-The project uses the official Telegram Serverless project layout:
+```bash
+npm run build
+```
 
-- `tgcloud.jsonc` serves the Vite `dist/` build as a Mini App.
-- `tgcloud/schema.js` defines the forum's SQLite tables.
-- `tgcloud/endpoints/` contains authenticated Mini App endpoints.
-- The platform supplies the verified Telegram user in `ctx.initData.user`.
+## Serverless backend
 
-Before deployment, run the Telegram Serverless project setup/login using the CLI access token from BotFather. Build the frontend before pushing; the platform does not run Vite's build for you.
+- `tgcloud/schema.js` описывает таблицы SQLite. Связи моделируются без foreign keys; уникальные индексы защищают повторные публикации по ключу запроса, реакции, закладки и жалобы.
+- `tgcloud/endpoints/` содержит endpoints ленты, публикаций, учебных материалов, групп колледжа, комментариев, реакций, закладок и жалоб.
+- `tgcloud/lib/forum.js` содержит проверку входных данных, rate limiting через официальный SDK cache и публичные проекции без Telegram ID.
+- `tgcloud.jsonc` содержит только хостинг статического Mini App. В проекте нет update handlers или настройки webhook.
+- Удаление публикаций и комментариев очищает текст и помечает записи как удалённые; технические строки остаются для целостности связей без foreign keys. Связанные реакции и закладки публикации удаляются. Текст, уже сохранённый в жалобе как снимок, может оставаться для модерации.
 
-**Important:** this repository already contains an aiogram long-polling bot. The forum project intentionally has no `tgcloud/handlers/` directory and must not add Telegram update handlers. Verify the bot's polling/webhook state in a test deployment before enabling Serverless on the production bot. Do not deploy until the existing bot's update delivery is confirmed unaffected.
+Административная панель доступна аккаунтам с ролью модератора или администратора: она показывает очередь жалоб, а для соответствующих ролей — управление разделами и префиксами и журнал действий. Наличие панели само по себе не гарантирует своевременную проверку жалоб. Ошибки SDK не маскируются.
 
-The endpoints and schema are an initial backend foundation and still require end-to-end testing against the live Serverless runtime before production use.
+Старая таблица профилей отмечена в схеме как устаревшая и подлежащая удалению: прежняя регистрация могла хранить имя, username и фото. Новая версия endpoints не читает и не возвращает эти поля. Удаление таблицы требует отдельной миграции и здесь не выполнялось. До применения миграции существующие записи остаются в серверной базе.
+
+## Важные ограничения
+
+Каталог групп в `tgcloud/lib/collegeGroups.js` — снимок списка из проекта расписания; он не синхронизируется с базой бота автоматически. Выбор группы хранится только в базе форума. Переход по ссылке передаёт ID боту как `/start group_<id>`; бот должен быть обновлён соответствующей версией, чтобы применить выбор.
+
+Материалы форума хранятся отдельно и видны после одобрения модератором. Существующая база бота не доступна Mini App. Для импорта старых материалов нужен отдельный экспорт из хоста бота; локальная копия `data/bot.db` в workspace отсутствует.
+
+Существующий Python/aiogram бот расписания работает через long polling на отдельном хостинге. Интеграция не меняет его polling, webhook или токен.
+
+Не запускайте `npm run deploy`: этот скрипт вызывает `tgcloud push`. Публикация, миграции и изменения webhook должны выполняться только после отдельного разрешения и проверки целевого бота. `npm run build` не публикует приложение.

@@ -352,46 +352,27 @@ class TestCheatList(CheatTestCase):
 
 
 class TestCheatSuggestions(CheatTestCase):
-    def test_suggestion_waits_for_review_and_stays_hidden(self):
+    def test_legacy_suggestion_draft_is_redirected_to_forum(self):
         run(bot.cb_cheat_new_pick(self.callback("cheat:newpick:0")))
-        self.assertEqual(
-            bot.get_user_settings(USER_ID)["pending_action"], "cheat_submit:0"
-        )
-
         message = self.message(
             text="Ответы на билеты\nБилет 1 — определение\nБилет 2 — теорема"
         )
         run(bot.cmd_text_schedule(message))
-
         self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
-        cheat = self.last_cheat()
-        self.assertEqual(cheat["status"], "pending")
-        self.assertEqual(cheat["created_by"], USER_ID)
-        self.assertEqual(bot.list_cheats()[1], 0)
-        self.assertEqual(bot.search_cheats("билеты"), [])
-        self.assertIn("Отправлено на проверку", message.answers[-1][0])
+        self.assertEqual(bot.cheat_stats()["cheats"], 0)
+        self.assertIn("перенесены", message.answers[-1][0])
+        self.assertEqual(message.answers[-1][1].inline_keyboard[0][0].url,
+                         bot.FORUM_URL)
 
-        # Заявка уходит проверяющему вместе с кнопками решения.
-        self.assertIn("Новый чит на проверке",
-                      " ".join(self.fake_bot.texts_for(MODERATOR_ID)))
-        markup = self.fake_bot.markup_for(MODERATOR_ID)
-        self.assertIn(f"cheat:mod:c:{cheat['id']}:ok", _button_callbacks(markup))
-        self.assertIn(f"cheat:mod:c:{cheat['id']}:no", _button_callbacks(markup))
-
-    def test_invalid_submission_keeps_the_mode_and_explains(self):
+    def test_legacy_folder_draft_is_cleared_and_redirected(self):
         run(bot.cb_cheat_new_pick(self.callback("cheat:newpick:0")))
-        message = self.message(text="Только название")
+        bot.set_pending_action(USER_ID, "folder_submit:topic")
+        message = self.message(text="Теория вероятностей")
         run(bot.cmd_text_schedule(message))
-        self.assertIn("содержимое", message.answers[-1][0])
-        self.assertEqual(
-            bot.get_user_settings(USER_ID)["pending_action"], "cheat_submit:0"
-        )
+        self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
         self.assertEqual(bot.cheat_stats()["pending_cheats"], 0)
-
-        message = self.message(text="Название\n" + "а" * (bot.CHEAT_CONTENT_MAX + 1))
-        run(bot.cmd_text_schedule(message))
-        self.assertIn("длиннее", message.answers[-1][0])
-        self.assertEqual(bot.cheat_stats()["pending_cheats"], 0)
+        self.assertEqual(bot.cheat_stats()["pending_folders"], 0)
+        self.assertIn("перенесены", message.answers[-1][0])
 
     def test_approval_publishes_and_notifies_author(self):
         cheat_id = bot.create_cheat(
@@ -462,14 +443,9 @@ class TestCheatSuggestions(CheatTestCase):
     def test_suggestion_into_folder(self):
         folder_id = self.approved_folder(title="Математика")
         run(bot.cb_cheat_new_pick(self.callback(f"cheat:newpick:{folder_id}")))
-        self.assertEqual(
-            bot.get_user_settings(USER_ID)["pending_action"],
-            f"cheat_submit:{folder_id}",
-        )
         run(bot.cmd_text_schedule(self.message(text="Производная\nПравила")))
-        cheat = self.last_cheat()
-        self.assertEqual(cheat["folder_id"], folder_id)
-        self.assertEqual(cheat["status"], "pending")
+        self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
+        self.assertEqual(bot.cheat_stats()["pending_cheats"], 0)
 
     def test_group_chat_cannot_submit(self):
         callback = self.callback("cheat:newpick:0")
@@ -478,35 +454,26 @@ class TestCheatSuggestions(CheatTestCase):
         self.assertEqual(callback.callback_answers[-1][1], True)
         self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
 
-    def test_photo_cheat_keeps_file_and_caption(self):
+    def test_photo_upload_during_legacy_draft_redirects_to_forum(self):
         run(bot.cb_cheat_new_pick(self.callback("cheat:newpick:0")))
         message = self.message(text="")
         message.photo = [SimpleNamespace(file_id="small"),
                          SimpleNamespace(file_id="big")]
         message.caption = "Конспект\nСтраница 1"
         run(bot.on_broadcast_media(message))
+        self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
+        self.assertEqual(bot.cheat_stats()["pending_cheats"], 0)
+        self.assertIn("перенесены", message.answers[-1][0])
 
-        cheat = self.last_cheat()
-        self.assertEqual(cheat["media_type"], "photo")
-        self.assertEqual(cheat["media_file_id"], "big")
-        self.assertEqual(cheat["title"], "Конспект")
-        self.assertEqual(cheat["content"], "Страница 1")
-        self.assertEqual(cheat["status"], "pending")
-
-        # Проверяющему уходит само фото, а не только текст.
-        self.assertEqual(self.fake_bot.photos[0][0], MODERATOR_ID)
-        self.assertEqual(self.fake_bot.photos[0][1], "big")
-        self.assertIn("Конспект", self.fake_bot.photos[0][2])
-
-    def test_document_without_caption_uses_file_name(self):
+    def test_document_upload_during_legacy_draft_redirects_to_forum(self):
         run(bot.cb_cheat_new_pick(self.callback("cheat:newpick:0")))
         message = self.message(text="")
         message.document = SimpleNamespace(file_id="doc-1",
                                            file_name="Лекция_1.pdf")
         run(bot.on_broadcast_media(message))
-        cheat = self.last_cheat()
-        self.assertEqual(cheat["media_type"], "document")
-        self.assertEqual(cheat["title"], "Лекция_1")
+        self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
+        self.assertEqual(bot.cheat_stats()["pending_cheats"], 0)
+        self.assertIn("перенесены", message.answers[-1][0])
 
 
 class TestCheatAccess(CheatTestCase):
@@ -527,16 +494,12 @@ class TestCheatAccess(CheatTestCase):
         self.assertNotEqual(bot.get_cheat(cheat_id)["status"], "deleted")
         self.assertEqual(self.fake_bot.messages, [])
 
-    def test_panel_button_is_only_shown_to_moderator(self):
+    def test_old_cheats_button_redirects_everyone_to_forum(self):
         callback = self.callback("cheats", chat_id=USER_ID)
         run(bot.cb_cheats(callback))
-        self.assertNotIn("Управление",
-                         _button_labels(callback.message.answers[-1][1]))
-
-        callback = self.callback("cheats", chat_id=MODERATOR_ID)
-        run(bot.cb_cheats(callback))
-        self.assertIn("Управление",
-                      _button_labels(callback.message.answers[-1][1]))
+        text, markup = callback.message.answers[-1]
+        self.assertIn("перенесены", text)
+        self.assertEqual(markup.inline_keyboard[0][0].url, bot.FORUM_URL)
 
     def test_panel_screen_shows_counts(self):
         self.approved_cheat(title="Производная")
@@ -550,84 +513,45 @@ class TestCheatAccess(CheatTestCase):
         for expected in ("Добавить чит", "Создать папку", "На проверке · 1"):
             self.assertIn(expected, _button_labels(markup))
 
-    def test_addcheat_command_is_moderator_only(self):
+    def test_addcheat_command_no_longer_writes_to_bot_database(self):
         message = self.message(text="/addcheat Шпаргалка | Формула Эйлера")
         run(bot.cmd_add_cheat(message))
         self.assertEqual(bot.cheat_stats()["cheats"], 0)
-        self.assertEqual(message.answers, [("Команда недоступна", None)])
+        self.assertIn("перенесены", message.answers[-1][0])
+        self.assertEqual(message.answers[-1][1].inline_keyboard[0][0].url, bot.FORUM_URL)
 
-        message = self.message(chat_id=MODERATOR_ID,
-                               text="/addcheat Шпаргалка | Формула Эйлера")
+        message = self.message(chat_id=MODERATOR_ID, text="/addcheat Шпаргалка | Формула Эйлера")
         run(bot.cmd_add_cheat(message))
-        self.assertEqual(bot.cheat_stats()["cheats"], 1)
-        cheat = self.last_cheat()
-        self.assertEqual(cheat["status"], "approved")
-        self.assertEqual(cheat["title"], "Шпаргалка")
-        self.assertEqual(cheat["content"], "Формула Эйлера")
-        self.assertIsNone(cheat["created_by"])
-        self.assertEqual(cheat["author_name"], "")
+        self.assertEqual(bot.cheat_stats()["cheats"], 0)
+        self.assertIn("перенесены", message.answers[-1][0])
 
-    def test_addcheat_command_explains_format(self):
+    def test_addcheat_legacy_command_redirects_without_parsing(self):
         message = self.message(chat_id=MODERATOR_ID, text="/addcheat без палочки")
         run(bot.cmd_add_cheat(message))
-        self.assertIn("Формат", message.answers[-1][0])
+        self.assertEqual(message.answers[-1][1].inline_keyboard[0][0].url, bot.FORUM_URL)
         self.assertEqual(bot.cheat_stats()["cheats"], 0)
 
-    def test_panel_quick_add_publishes_immediately_without_author(self):
+    def test_legacy_panel_draft_is_redirected_without_publishing(self):
         folder_id = self.approved_folder(title="Математика")
         run(bot.cb_cheat_add_pick(
             self.callback(f"cheat:addpick:{folder_id}", chat_id=MODERATOR_ID)
         ))
-        self.assertEqual(
-            bot.get_user_settings(MODERATOR_ID)["pending_action"],
-            f"cheat_submit:{folder_id}",
-        )
         message = self.message(chat_id=MODERATOR_ID,
                                text="Производная\nПравила дифференцирования")
         run(bot.cmd_text_schedule(message))
-
-        cheat = self.last_cheat()
-        self.assertEqual(cheat["status"], "approved")
-        self.assertEqual(cheat["folder_id"], folder_id)
-        self.assertIsNone(cheat["created_by"])
-        self.assertEqual(cheat["author_name"], "")
-        self.assertEqual(len(bot.search_cheats("производная")), 1)
-        # Заявка на проверку не создаётся — публикация сразу.
-        self.assertEqual(bot.cheat_stats()["pending_cheats"], 0)
-        self.assertEqual(self.fake_bot.texts_for(MODERATOR_ID), [])
-        self.assertIn("Чит опубликован", message.answers[-1][0])
+        self.assertEqual(bot.get_user_settings(MODERATOR_ID)["pending_action"], "")
+        self.assertEqual(bot.cheat_stats()["cheats"], 0)
+        self.assertIn("перенесены", message.answers[-1][0])
 
 
 class TestCheatFolders(CheatTestCase):
-    def test_folder_suggestion_is_moderated(self):
+    def test_legacy_folder_suggestion_is_redirected(self):
         run(bot.cb_cheat_folder_kind(self.callback("cheat:folder_kind:topic")))
-        self.assertEqual(
-            bot.get_user_settings(USER_ID)["pending_action"],
-            "folder_submit:topic",
-        )
         message = self.message(text="Теория вероятностей\nФормулы и задачи")
         run(bot.cmd_text_schedule(message))
-
-        folder = self.last_folder()
-        self.assertEqual(folder["status"], "pending")
-        self.assertEqual(folder["kind"], "topic")
-        self.assertEqual(folder["description"], "Формулы и задачи")
-        self.assertEqual(folder["created_by"], USER_ID)
-        self.assertEqual(bot.list_cheat_folders()[1], 0)
-        self.assertIn("Отправлено на проверку", message.answers[-1][0])
-        markup = self.fake_bot.markup_for(MODERATOR_ID)
-        self.assertIn(f"cheat:mod:f:{folder['id']}:ok", _button_callbacks(markup))
-
-        # На папку без публикации подписаться нельзя.
-        run(bot.cb_cheat_subscribe(self.callback(f"cheat:sub:{folder['id']}:1")))
-        self.assertFalse(bot.cheat_folder_subscription(USER_ID, folder["id"]))
-
-        run(bot.cb_cheat_moderation(
-            self.callback(f"cheat:mod:f:{folder['id']}:ok", chat_id=MODERATOR_ID)
-        ))
-        self.assertEqual(bot.get_cheat_folder(folder["id"])["status"], "approved")
-        self.assertEqual(bot.list_cheat_folders()[1], 1)
-        self.assertIn("опубликована", " ".join(self.fake_bot.texts_for(USER_ID)))
+        self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
+        self.assertEqual(bot.cheat_stats()["pending_folders"], 0)
+        self.assertIn("перенесены", message.answers[-1][0])
 
     def test_subscription_toggles_and_lists_my_folders(self):
         folder_id = self.approved_folder(title="Математика")
@@ -681,56 +605,37 @@ class TestCheatFolders(CheatTestCase):
         ))
         self.assertEqual(self.fake_bot.texts_for(SUBSCRIBER_ID), [])
 
-    def test_single_teacher_match_is_linked_to_directory(self):
-        member = bot.STAFF_BY_ID[69]  # Аглиуллина Фирдаус Хуснулловна
+    def test_legacy_teacher_folder_draft_is_redirected(self):
         run(bot.cb_cheat_folder_kind(self.callback("cheat:folder_kind:teacher")))
-        run(bot.cmd_text_schedule(self.message(text="Аглиуллина")))
-        folder = self.last_folder()
-        self.assertEqual(folder["staff_id"], member.staff_id)
-        self.assertEqual(folder["title"], member.full_name)
-        self.assertEqual(folder["kind"], "teacher")
-        self.assertEqual(folder["status"], "pending")
+        message = self.message(text="Аглиуллина")
+        run(bot.cmd_text_schedule(message))
+        self.assertIsNone(self.last_folder())
+        self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
+        self.assertIn("перенесены", message.answers[-1][0])
 
-    def test_ambiguous_teacher_is_clarified_before_creation(self):
+    def test_legacy_ambiguous_teacher_folder_draft_is_redirected(self):
         run(bot.cb_cheat_folder_kind(self.callback("cheat:folder_kind:teacher")))
         message = self.message(text="Карамов\nЛекции и практика")
         run(bot.cmd_text_schedule(message))
-
-        # Папка ещё не создана: ждём выбора.
         self.assertIsNone(self.last_folder())
         self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
-        markup = message.answers[-1][1]
-        callbacks = _button_callbacks(markup)
-        self.assertIn("cheat:staff:0", callbacks)
-        staff_ids = [int(value.split(":")[2]) for value in callbacks
-                     if value.startswith("cheat:staff:") and value != "cheat:staff:0"]
-        self.assertGreaterEqual(len(staff_ids), 2)
+        self.assertIn("перенесены", message.answers[-1][0])
 
-        run(bot.cb_cheat_staff_pick(self.callback(f"cheat:staff:{staff_ids[0]}")))
-        folder = self.last_folder()
-        self.assertEqual(folder["staff_id"], staff_ids[0])
-        self.assertEqual(folder["title"],
-                         bot.STAFF_BY_ID[staff_ids[0]].full_name)
-        self.assertEqual(folder["description"], "Лекции и практика")
-        self.assertEqual(folder["status"], "pending")
-
-    def test_ambiguous_teacher_can_keep_typed_title(self):
+    def test_legacy_teacher_query_draft_is_redirected(self):
         run(bot.cb_cheat_folder_kind(self.callback("cheat:folder_kind:teacher")))
-        run(bot.cmd_text_schedule(self.message(text="Карамов")))
-        run(bot.cb_cheat_staff_pick(self.callback("cheat:staff:0")))
-        folder = self.last_folder()
-        self.assertEqual(folder["title"], "Карамов")
-        self.assertIsNone(folder["staff_id"])
-        self.assertEqual(folder["status"], "pending")
+        message = self.message(text="Карамов")
+        run(bot.cmd_text_schedule(message))
+        self.assertIsNone(self.last_folder())
+        self.assertIn("перенесены", message.answers[-1][0])
 
-    def test_duplicate_folder_is_not_created(self):
+    def test_duplicate_folder_draft_is_redirected(self):
         self.approved_folder(title="Математика")
         run(bot.cb_cheat_folder_kind(self.callback("cheat:folder_kind:topic")))
         message = self.message(text="математика")
         run(bot.cmd_text_schedule(message))
         self.assertEqual(bot.list_cheat_folders()[1], 1)
         self.assertEqual(bot.cheat_stats()["pending_folders"], 0)
-        self.assertIn("Такая папка уже есть", message.answers[-1][0])
+        self.assertIn("перенесены", message.answers[-1][0])
 
     def test_folder_screen_lists_its_cheats(self):
         folder_id = self.approved_folder(title="Математика")
@@ -747,28 +652,20 @@ class TestCheatFolders(CheatTestCase):
         self.assertNotIn("Чужой", labels)
         self.assertIn("Подписаться", labels)
 
-    def test_folder_without_teacher_in_directory_keeps_title(self):
+    def test_legacy_new_teacher_draft_is_redirected(self):
         run(bot.cb_cheat_folder_kind(self.callback("cheat:folder_kind:teacher")))
-        run(bot.cmd_text_schedule(self.message(text="Новый Преподаватель")))
-        folder = self.last_folder()
-        self.assertEqual(folder["title"], "Новый Преподаватель")
-        self.assertIsNone(folder["staff_id"])
-        self.assertEqual(folder["status"], "pending")
+        message = self.message(text="Новый Преподаватель")
+        run(bot.cmd_text_schedule(message))
+        self.assertIsNone(self.last_folder())
+        self.assertIn("перенесены", message.answers[-1][0])
 
-    def test_moderator_creates_folder_immediately(self):
+    def test_legacy_moderator_folder_draft_is_redirected(self):
         run(bot.cb_cheat_panel(self.callback("cheat:panel:kind:topic",
                                              chat_id=MODERATOR_ID)))
-        self.assertEqual(
-            bot.get_user_settings(MODERATOR_ID)["pending_action"],
-            "folder_submit:topic",
-        )
-        run(bot.cmd_text_schedule(
-            self.message(chat_id=MODERATOR_ID, text="Сопромат")
-        ))
-        folder = self.last_folder()
-        self.assertEqual(folder["status"], "approved")
-        self.assertIsNone(folder["created_by"])
-        self.assertEqual(folder["author_name"], "")
+        message = self.message(chat_id=MODERATOR_ID, text="Сопромат")
+        run(bot.cmd_text_schedule(message))
+        self.assertIsNone(self.last_folder())
+        self.assertIn("перенесены", message.answers[-1][0])
         self.assertEqual(bot.cheat_stats()["pending_folders"], 0)
 
 
@@ -808,64 +705,61 @@ class TestCheatDeletion(CheatTestCase):
 
 
 class TestCheatScreens(CheatTestCase):
-    def test_home_screen_counts_and_buttons(self):
-        folder_id = self.approved_folder(title="Математика")
-        self.approved_cheat(title="Производная", folder_id=folder_id)
-        bot.subscribe_cheat_folder(USER_ID, folder_id)
+    def test_retired_callbacks_redirect_but_moderation_callbacks_remain(self):
+        self.assertTrue(bot._is_retired_cheat_callback(
+            SimpleNamespace(data="cheat:list:0")
+        ))
+        self.assertFalse(bot._is_retired_cheat_callback(
+            SimpleNamespace(data="cheat:mod:c:12:ok")
+        ))
+        self.assertFalse(bot._is_retired_cheat_callback(
+            SimpleNamespace(data="cheat:panel:queue")
+        ))
+
+        bot.set_pending_action(USER_ID, "folder_submit:topic")
+        callback = self.callback("cheat:list:0")
+        run(bot.cb_retired_cheat_action(callback))
+        self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
+        self.assertEqual(callback.message.answers[-1][1].inline_keyboard[0][0].url,
+                         bot.FORUM_URL)
+
+    def test_old_home_button_redirects_to_forum(self):
         callback = self.callback("cheats")
         run(bot.cb_cheats(callback))
         text, markup = callback.message.answers[-1]
-        self.assertIn("Читы", text)
-        self.assertIn("облегчает учёбу", text)
-        self.assertIn("1 чит", text)
-        self.assertIn("1 папка", text)
-        self.assertIn("Моих подписок: 1", text)
-        labels = _button_labels(markup)
-        for expected in ("Поиск по ключевым словам", "Список читов", "Папки",
-                         "Мои папки", "Предложить чит", "Предложить папку"):
-            self.assertIn(expected, labels)
+        self.assertIn("перенесены", text)
+        self.assertEqual(markup.inline_keyboard[0][0].url, bot.FORUM_URL)
 
-    def test_search_button_waits_for_query_and_paginates(self):
-        for index in range(10):
-            self.approved_cheat(title=f"Билет {index}", content="математика")
+    def test_legacy_search_query_redirects_to_forum(self):
         run(bot.cb_cheat_search(self.callback("cheat:search")))
         self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"],
                          "cheat_search")
-
         message = self.message(text="Билет")
         run(bot.cmd_text_schedule(message))
         self.assertEqual(bot.get_user_settings(USER_ID)["pending_action"], "")
-        text, markup = message.answers[-1]
-        self.assertIn("Поиск: «Билет»", text)
-        self.assertIn("Найдено читов: 10", text)
-        self.assertIn("cheat:srch:1", _button_callbacks(markup))
+        self.assertIn("перенесены", message.answers[-1][0])
 
-        # Страница результатов берёт сохранённый запрос.
-        callback = self.callback("cheat:srch:1")
-        run(bot.cb_cheat_search_results(callback))
-        text, markup = callback.message.answers[-1]
-        self.assertIn("Поиск: «Билет»", text)
-        self.assertIn("cheat:srch:0", _button_callbacks(markup))
-
-    def test_search_without_results(self):
+    def test_text_cheats_search_redirects_to_forum(self):
         message = self.message(text="читы квантовая телепортация")
         run(bot.cmd_text_schedule(message))
-        text, _markup = message.answers[-1]
-        self.assertIn("Ничего не найдено", text)
+        self.assertIn("перенесены", message.answers[-1][0])
+        self.assertEqual(message.answers[-1][1].inline_keyboard[0][0].url,
+                         bot.FORUM_URL)
 
-    def test_text_command_opens_section(self):
+    def test_text_command_redirects_to_forum(self):
         message = self.message(text="читы")
         run(bot.cmd_text_schedule(message))
-        self.assertIn("Читы", message.answers[-1][0])
-        self.assertIn("Поиск по ключевым словам",
-                      _button_labels(message.answers[-1][1]))
+        self.assertIn("перенесены", message.answers[-1][0])
+        self.assertEqual(message.answers[-1][1].inline_keyboard[0][0].url,
+                         bot.FORUM_URL)
 
-    def test_cheats_command_searches_with_argument(self):
+    def test_cheats_command_redirects_to_forum(self):
         self.approved_cheat(title="Производная", content="Правила")
         message = self.message(text="/cheats производная")
         run(bot.cmd_cheats(message))
-        text, _markup = message.answers[-1]
-        self.assertIn("Поиск: «производная»", text)
+        self.assertIn("перенесены", message.answers[-1][0])
+        self.assertEqual(message.answers[-1][1].inline_keyboard[0][0].url,
+                         bot.FORUM_URL)
 
     def test_cheat_card_is_public_and_has_no_author(self):
         folder_id = self.approved_folder(title="Математика")
@@ -920,18 +814,15 @@ class TestCheatScreens(CheatTestCase):
         run(bot.cmd_text_schedule(message))
         self.assertEqual(bot.cheat_stats()["pending_cheats"], 0)
 
-    def test_main_menu_has_cheats_button(self):
+    def test_main_menu_no_longer_has_cheats_button(self):
         markup = bot.main_keyboard(False, has_group=True)
-        self.assertIn("cheats", _button_callbacks(markup))
+        self.assertNotIn("cheats", _button_callbacks(markup))
 
-    def test_group_chat_sees_no_submit_buttons(self):
+    def test_old_group_chat_cheats_button_redirects_to_forum(self):
         callback = self.callback("cheats")
         callback.message.chat.type = "group"
         run(bot.cb_cheats(callback))
-        labels = _button_labels(callback.message.answers[-1][1])
-        self.assertIn("Список читов", labels)
-        self.assertNotIn("Предложить чит", labels)
-        self.assertNotIn("Предложить папку", labels)
+        self.assertEqual(callback.message.answers[-1][1].inline_keyboard[0][0].url, bot.FORUM_URL)
 
     def test_group_subscription_requires_chat_admin(self):
         folder_id = self.approved_folder(title="Математика")

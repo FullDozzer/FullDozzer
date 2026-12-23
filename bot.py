@@ -137,6 +137,7 @@ except ValueError:
 
 # Токен берётся только из переменной окружения / .env, не из кода.
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+FORUM_URL = os.getenv("FORUM_URL", "https://app8604873282.tgcloud.ai/").strip()
 
 # Rate limiter. Значения достаточно мягкие для обычного просмотра расписания,
 # но защищают сайт и генератор от автоматического шквала запросов.
@@ -8800,7 +8801,6 @@ def main_keyboard(is_subscribed: bool, has_group: bool = True) -> InlineKeyboard
          InlineKeyboardButton(text="Преподаватели", callback_data="teacher")],
         [InlineKeyboardButton(text="Топ преподавателей", callback_data="top"),
          InlineKeyboardButton(text="График нагрузки", callback_data="graph")],
-        [InlineKeyboardButton(text="Читы", callback_data="cheats")],
         [InlineKeyboardButton(
             text="Уведомления: вкл." if is_subscribed else "Уведомления: выкл.",
             callback_data="notifications")],
@@ -8843,8 +8843,7 @@ def group_course_keyboard(include_menu: bool = True) -> InlineKeyboardMarkup:
             )
             for course in chunk
         ])
-    footer = [InlineKeyboardButton(text="Преподаватели", callback_data="teacher"),
-              InlineKeyboardButton(text="Читы", callback_data="cheats")]
+    footer = [InlineKeyboardButton(text="Преподаватели", callback_data="teacher")]
     if include_menu:
         footer.append(InlineKeyboardButton(text="Главное меню", callback_data="menu"))
     rows.append(footer)
@@ -9914,8 +9913,15 @@ async def cmd_start(message: Message):
     chat_id = message.chat.id
     save_user_profile(message.from_user, chat_id)
     set_pending_action(chat_id, "")
-    selected_group_id = get_user_settings(chat_id).get("group_id")
     is_help = (message.text or "").lstrip().lower().startswith("/help")
+    start_payload = (message.text or "").split(maxsplit=1)
+    start_payload = start_payload[1].strip() if len(start_payload) > 1 else ""
+    group_match = re.fullmatch(r"group_(\d+)", start_payload)
+    if not is_help and group_match:
+        group_id = int(group_match.group(1))
+        if group_id in GROUPS:
+            set_user_group(chat_id, group_id)
+    selected_group_id = get_user_settings(chat_id).get("group_id")
     if is_help:
         hint = (
             "Группа ещё не выбрана — нажмите «Выбрать группу» или /groups.\n\n"
@@ -9931,13 +9937,11 @@ async def cmd_start(message: Message):
                 "«Выбрать группу» — пошаговый выбор: курс → специальность → группа.\n"
                 "«Преподаватели» — поиск по фамилии и отдельные уведомления.\n\n"
                 "«Топ преподавателей» и «График нагрузки» — аналитика группы.\n\n"
-                "«Читы» — материалы, облегчающие учёбу: поиск по ключевым "
-                "словам, папки по преподавателям и темам, подписки на новые "
-                "читы.\n\n"
+                "Учебные материалы доступны в Mellow Forum.\n\n"
                 "Команды: /today, /schedule, /date, /groups, /teacher, "
                 "/top, /graph, /cheats, /subscribe, /status.\n"
                 "Без слэша: «расписание на завтра», «топ», "
-                "«график за 3 месяца», «читы математика»."
+                "«график за 3 месяца»."
             ),
             main_keyboard(
                 _is_subscribed(chat_id), has_group=selected_group_id is not None
@@ -11299,55 +11303,53 @@ async def _cheat_drop_keyboard(callback) -> None:
 # --- команды и кнопки ------------------------------------------------
 
 
+def _forum_materials_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Открыть учебные материалы", url=FORUM_URL),
+    ]])
+
+
+async def _show_forum_materials(destination) -> None:
+    chat_id = getattr(getattr(destination, "chat", None), "id", None)
+    if chat_id is not None:
+        pending = get_user_settings(chat_id).get("pending_action", "")
+        if pending.startswith(("cheat_", "cheat:", "folder_submit:")):
+            set_pending_action(chat_id, "")
+    await destination.answer(
+        "Учебные материалы перенесены в Mellow Forum.",
+        reply_markup=_forum_materials_keyboard(),
+    )
+
+
 @dp.message(BotCommandFilter("cheats"))
 async def cmd_cheats(message: Message):
-    """/cheats — раздел читов; /cheats <слова> — сразу поиск."""
-    save_user_profile(message.from_user, message.chat.id)
-    if _cheat_is_private(message):
-        set_pending_action(message.chat.id, "")
-    parts = (message.text or "").split(maxsplit=1)
-    query = parts[1].strip() if len(parts) > 1 else ""
-    if query:
-        await _show_cheat_search(message, query)
-        return
-    await _show_cheats_home(message)
+    """/cheats opens the study materials section in Mellow Forum."""
+    await _show_forum_materials(message)
 
 
 @dp.message(BotCommandFilter("addcheat"))
 async def cmd_add_cheat(message: Message):
-    """Быстрое добавление одной строкой: /addcheat Название | содержимое.
-
-    Команда не публикуется в меню и работает только у ID из ADMIN_IDS.
-    """
-    if not _cheat_is_private(message):
-        return
-    if not is_cheat_moderator(_cheat_actor_id(message)):
-        await message.answer("Команда недоступна")
-        return
-    parts = (message.text or "").split(maxsplit=1)
-    submission = parse_cheat_inline(parts[1] if len(parts) > 1 else "")
-    error = submission.error or cheat_submission_error(submission)
-    if error:
-        await message.answer(error)
-        return
-    cheat_id = create_cheat(
-        title=submission.title,
-        content=submission.content,
-        keywords=extract_cheat_keywords(
-            submission.title, submission.content, submission.keywords
-        ),
-        status="approved",
-    )
-    await _show_cheat(message, get_cheat(cheat_id), None, back="home",
-                      page=0, header="<b>Чит опубликован</b>")
+    """/addcheat is retired; materials are submitted in Mellow Forum."""
+    await _show_forum_materials(message)
 
 
 @dp.callback_query(F.data == "cheats")
 async def cb_cheats(callback: CallbackQuery):
-    await _cheat_answer(callback)
-    if _cheat_is_private(callback):
-        set_pending_action(callback.message.chat.id, "")
-    await _show_cheats_home(callback)
+    await callback.answer()
+    await _show_forum_materials(callback.message)
+
+
+def _is_retired_cheat_callback(callback: CallbackQuery) -> bool:
+    data = callback.data or ""
+    return (data.startswith("cheat:")
+            and not data.startswith("cheat:mod:")
+            and data != "cheat:panel:queue")
+
+
+@dp.callback_query(_is_retired_cheat_callback)
+async def cb_retired_cheat_action(callback: CallbackQuery):
+    await callback.answer()
+    await _show_forum_materials(callback.message)
 
 
 @dp.callback_query(F.data == "cheat:noop")
@@ -11750,8 +11752,8 @@ async def cb_broadcast_cancel(callback: CallbackQuery):
 @dp.message(F.chat.type == "private", ~F.text)
 async def on_broadcast_media(message: Message):
     pending = get_user_settings(message.chat.id).get("pending_action", "")
-    if pending.startswith("cheat_submit:"):
-        await _accept_cheat_submission(message, pending)
+    if pending.startswith(("cheat_", "cheat:", "folder_submit:")):
+        await _show_forum_materials(message)
         return
     if pending == "broadcast_compose":
         await _accept_broadcast_content(message)
@@ -11770,8 +11772,10 @@ async def cmd_text_schedule(message: Message):
     if pending == "broadcast_compose":
         await _accept_broadcast_content(message)
         return
-    # Режимы ожидания раздела читов: поиск, отправка чита, заявка на папку.
-    if await _handle_cheat_pending(message, pending):
+    # Clear drafts from the retired bot-based materials flow.
+    if pending.startswith(("cheat_", "cheat:", "folder_submit:")):
+        set_pending_action(message.chat.id, "")
+        await _show_forum_materials(message)
         return
     if pending == "date":
         set_pending_action(message.chat.id, "")
@@ -11796,13 +11800,8 @@ async def cmd_text_schedule(message: Message):
 
     raw_text = message.text or ""
 
-    # «читы» и «читы <слова>» — раздел и поиск без слэша.
-    is_cheats, cheat_query = parse_cheats_text(raw_text)
-    if is_cheats:
-        if cheat_query:
-            await _show_cheat_search(message, cheat_query)
-        else:
-            await _show_cheats_home(message)
+    if parse_cheats_text(raw_text)[0]:
+        await _show_forum_materials(message)
         return
 
     # «топ» и «график» — текстовые команды без слэша.
@@ -11864,7 +11863,7 @@ async def on_chat_member_update(event: ChatMemberUpdated):
             "/today и /schedule — расписание\n"
             "/subscribe — уведомления об изменениях\n"
             "/teacher — расписание преподавателя\n"
-            "/cheats — читы: поиск, папки, подписки\n\n"
+            "Учебные материалы: Mellow Forum\n\n"
             "Настройки группового чата изменяет администратор.",
         )
     elif new_status in ("left", "kicked"):
@@ -12258,9 +12257,8 @@ async def cb_help(callback: CallbackQuery):
         "Основные действия доступны кнопками главного меню.\n"
         "«Выбрать / Сменить группу» — пошаговый выбор: курс → специальность → группа.\n"
         "«Преподаватели» — поиск по фамилии и отдельные уведомления.\n"
-        "«Читы» — поиск по ключевым словам, папки по преподавателям и "
-        "темам, подписки на новые читы.\n\n"
-        "Команды: /today, /schedule, /date, /groups, /teacher, /cheats, "
+        "Учебные материалы доступны в Mellow Forum.\n\n"
+        "Команды: /today, /schedule, /date, /groups, /teacher, "
         "/subscribe, /status.",
     )
 
