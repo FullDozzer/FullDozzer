@@ -4,6 +4,11 @@ import {
   Info, MessageCircle, Monitor, Moon, Pencil, Plus, Search, Settings, Share2, Shield, Sun,
   ThumbsUp, Trash2, Users, X
 } from "lucide-react";
+import {
+  MAX_AVATAR_DATA_URL_LENGTH,
+  MAX_POST_IMAGE_DATA_URL_LENGTH,
+  resizeImageFile,
+} from "./lib/image.js";
 import { callServerless, getTelegramWebApp } from "./lib/serverless.js";
 
 const POST_LIMIT = 5000;
@@ -72,28 +77,17 @@ function commentTree(comments) {
   return roots;
 }
 
-function resizeImageFile(file, maxSize) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Не удалось прочитать файл."));
-    reader.onload = () => {
-      const image = new Image();
-      image.onerror = () => reject(new Error("Не удалось обработать изображение."));
-      image.onload = () => {
-        const scale = Math.min(1, maxSize / Math.max(image.width, image.height));
-        const width = Math.max(1, Math.round(image.width * scale));
-        const height = Math.max(1, Math.round(image.height * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const context = canvas.getContext("2d");
-        context?.drawImage(image, 0, 0, width, height);
-        resolve(canvas.toDataURL("image/webp", 0.82));
-      };
-      image.src = reader.result;
-    };
-    reader.readAsDataURL(file);
-  });
+function PrefixBadges({ prefixes = [] }) {
+  if (!Array.isArray(prefixes) || prefixes.length === 0) return null;
+  return (
+    <span className="prefix-badges">
+      {prefixes.map((prefix) => (
+        <span className="prefix-badge" key={prefix.id} style={{ color: prefix.color, borderColor: prefix.color }}>
+          {prefix.icon && <span aria-hidden="true">{prefix.icon}</span>}{prefix.name}
+        </span>
+      ))}
+    </span>
+  );
 }
 
 function CommentNode({ comment, onReply, onDelete, onReport, onOpenUser, busyCommentId, postingComment }) {
@@ -101,7 +95,7 @@ function CommentNode({ comment, onReply, onDelete, onReport, onOpenUser, busyCom
     <article className="comment-item">
       <div className="comment-avatar" aria-hidden="true">{comment.avatarUrl ? <img src={comment.avatarUrl} alt="" /> : (comment.author || "У").slice(0, 1).toUpperCase()}</div>
       <div className="comment-content">
-        <div className="comment-heading"><button type="button" className="author-link" onClick={() => onOpenUser(comment.authorId)}><b>{comment.author || "Участник"}</b></button><time>{formatDate(comment.createdAt)}</time></div>
+        <div className="comment-heading"><button type="button" className="author-link" onClick={() => onOpenUser(comment.authorId)}><b>{comment.author || "Участник"}</b></button><PrefixBadges prefixes={comment.prefixes}/><time>{formatDate(comment.createdAt)}</time></div>
         <p>{comment.body}</p>
         <div className="comment-actions">
           <button type="button" disabled={postingComment} onClick={() => onReply(comment.id)}>Ответить</button>
@@ -183,6 +177,20 @@ function App() {
   const [adminPrefixes, setAdminPrefixes] = useState([]);
   const [adminNewSection, setAdminNewSection] = useState("");
   const [adminNewPrefix, setAdminNewPrefix] = useState("");
+  const [adminNewPrefixColor, setAdminNewPrefixColor] = useState("#5d7cf2");
+  const [adminNewPrefixIcon, setAdminNewPrefixIcon] = useState("");
+  const [adminNewPrefixOrder, setAdminNewPrefixOrder] = useState(0);
+  const [adminPrefixEdits, setAdminPrefixEdits] = useState({});
+  const [adminPrefixBusy, setAdminPrefixBusy] = useState(false);
+  const [adminUserQuery, setAdminUserQuery] = useState("");
+  const [adminUserResults, setAdminUserResults] = useState([]);
+  const [adminUserSearchState, setAdminUserSearchState] = useState("idle");
+  const [adminSelectedUser, setAdminSelectedUser] = useState(null);
+  const [adminSelectedRole, setAdminSelectedRole] = useState("");
+  const [adminUserBusy, setAdminUserBusy] = useState(false);
+  const [adminUserError, setAdminUserError] = useState("");
+  const [adminActionReason, setAdminActionReason] = useState("");
+  const [adminPrefixDuration, setAdminPrefixDuration] = useState("0");
   const [feedItems, setFeedItems] = useState([]);
   const [feedState, setFeedState] = useState("idle");
   const [feedError, setFeedError] = useState("");
@@ -679,7 +687,7 @@ function App() {
     setAvatarBusy(true);
     setProfileError("");
     try {
-      const dataUrl = await resizeImageFile(file, 512);
+      const dataUrl = await resizeImageFile(file, 512, MAX_AVATAR_DATA_URL_LENGTH);
       const result = await callServerless("uploadAvatar", { dataUrl });
       setProfileData((current) => ({ ...current, avatarUrl: result.avatarUrl }));
     } catch (error) {
@@ -729,13 +737,134 @@ function App() {
   async function createManagedPrefix(event) {
     event.preventDefault();
     if (!adminNewPrefix.trim()) return;
+    setAdminPrefixBusy(true);
+    setAdminError("");
     try {
-      await callServerless("createPrefix", { name: adminNewPrefix.trim(), color: "#5d7cf2", icon: null, sortOrder: adminPrefixes.length });
+      const created = await callServerless("createPrefix", {
+        name: adminNewPrefix.trim(),
+        color: adminNewPrefixColor,
+        icon: adminNewPrefixIcon.trim() || null,
+        sortOrder: Number(adminNewPrefixOrder),
+      });
       setAdminNewPrefix("");
+      setAdminNewPrefixColor("#5d7cf2");
+      setAdminNewPrefixIcon("");
+      setAdminNewPrefixOrder(adminPrefixes.length + 1);
       const prefixes = await callServerless("getPrefixes", {});
       setAdminPrefixes(prefixes);
+      setAdminPrefixEdits((current) => {
+        const next = { ...current };
+        delete next[created.id];
+        return next;
+      });
     } catch (error) {
       setAdminError(errorMessage(error));
+    } finally {
+      setAdminPrefixBusy(false);
+    }
+  }
+
+  function editManagedPrefix(prefixId, field, value) {
+    setAdminPrefixEdits((current) => ({
+      ...current,
+      [prefixId]: { ...current[prefixId], [field]: value },
+    }));
+  }
+
+  async function saveManagedPrefix(event, prefix) {
+    event.preventDefault();
+    const edited = { ...prefix, ...adminPrefixEdits[prefix.id] };
+    setAdminPrefixBusy(true);
+    setAdminError("");
+    try {
+      const updated = await callServerless("updatePrefix", {
+        prefixId: prefix.id,
+        name: edited.name,
+        color: edited.color,
+        icon: edited.icon || null,
+        sortOrder: Number(edited.sortOrder),
+        active: Boolean(edited.active),
+        reason: adminActionReason.trim() || undefined,
+      });
+      setAdminPrefixes((current) => current.map((item) => item.id === prefix.id ? updated : item));
+      setAdminPrefixEdits((current) => {
+        const next = { ...current };
+        delete next[prefix.id];
+        return next;
+      });
+    } catch (error) {
+      setAdminError(errorMessage(error));
+    } finally {
+      setAdminPrefixBusy(false);
+    }
+  }
+
+  async function searchManagedUsers(event) {
+    event.preventDefault();
+    const query = adminUserQuery.trim().replace(/^@/, "");
+    setAdminUserError("");
+    if (query.length < 2) {
+      setAdminUserError("Введите минимум 2 символа username или никнейма.");
+      return;
+    }
+    setAdminUserSearchState("loading");
+    setAdminSelectedUser(null);
+    try {
+      const users = await callServerless("searchUsers", { query });
+      setAdminUserResults(users);
+      setAdminUserSearchState("loaded");
+      if (users.length === 0) setAdminUserError("Пользователи не найдены.");
+    } catch (error) {
+      setAdminUserSearchState("error");
+      setAdminUserError(errorMessage(error));
+    }
+  }
+
+  function updateManagedUser(userId, update) {
+    setAdminSelectedUser((current) => current?.userId === userId ? { ...current, ...update } : current);
+    setAdminUserResults((current) => current.map((user) => user.userId === userId
+      ? { ...user, ...update }
+      : user));
+  }
+
+  async function saveManagedRole() {
+    if (!adminSelectedUser || !permissions?.canManageRoles) return;
+    setAdminUserBusy(true);
+    setAdminUserError("");
+    try {
+      const result = await callServerless("assignRole", {
+        userId: adminSelectedUser.userId,
+        role: adminSelectedRole,
+        reason: adminActionReason.trim() || undefined,
+      });
+      updateManagedUser(result.userId, { role: result.role });
+    } catch (error) {
+      setAdminUserError(errorMessage(error));
+    } finally {
+      setAdminUserBusy(false);
+    }
+  }
+
+  async function toggleManagedPrefix(prefix) {
+    if (!adminSelectedUser || adminSelectedUser.userId === profileData?.userId) return;
+    const assigned = adminSelectedUser.prefixes.some((item) => item.id === prefix.id);
+    setAdminUserBusy(true);
+    setAdminUserError("");
+    try {
+      await callServerless(assigned ? "removePrefix" : "assignPrefix", {
+        userId: adminSelectedUser.userId,
+        prefixId: prefix.id,
+        expiresInDays: Number(adminPrefixDuration),
+        reason: adminActionReason.trim() || undefined,
+      });
+      const nextPrefixes = assigned
+        ? adminSelectedUser.prefixes.filter((item) => item.id !== prefix.id)
+        : [...adminSelectedUser.prefixes, prefix];
+      updateManagedUser(adminSelectedUser.userId, { prefixes: nextPrefixes });
+    } catch (error) {
+      setAdminUserError(errorMessage(error));
+    } finally {
+      setAdminUserBusy(false);
     }
   }
 
@@ -1131,6 +1260,7 @@ function App() {
                 ? <img className="profile-avatar profile-avatar--large" src={profileData.avatarUrl} alt="" />
                 : <span className="anonymous-avatar anonymous-avatar--large" aria-hidden="true">{(profileData?.displayName || "У").slice(0, 1).toUpperCase()}</span>}
               <h2>{profileData?.displayName || "Участник"}</h2>
+              <PrefixBadges prefixes={profileData?.prefixes}/>
               <p className="profile-username">@{profileData?.username || "загрузка"}</p>
               {profileData?.bio && <p className="profile-bio">{profileData.bio}</p>}
               <div className="college-group-picker">
@@ -1230,6 +1360,7 @@ function App() {
                     ? <img className="profile-avatar profile-avatar--large" src={publicProfile.avatarUrl} alt="" />
                     : <span className="anonymous-avatar anonymous-avatar--large" aria-hidden="true">{publicProfile.displayName.slice(0, 1).toUpperCase()}</span>}
                   <h2>{publicProfile.displayName}</h2>
+                  <PrefixBadges prefixes={publicProfile.prefixes}/>
                   <p className="profile-username">@{publicProfile.username}</p>
                   {publicProfile.bio && <p className="profile-bio">{publicProfile.bio}</p>}
                   {publicProfile.isPrivate && <p className="muted">Закрытый профиль</p>}
@@ -1296,12 +1427,96 @@ function App() {
                     </form>
                   </>}
                   {permissions.canManagePrefixes && <>
-                    <div className="admin-section-heading audit-heading"><h2>Префиксы</h2><span>{adminPrefixes.length}</span></div>
-                    {adminPrefixes.map((prefix) => <article className="admin-list-row" key={prefix.id}><b style={{ color: prefix.color }}>{prefix.name}</b><span>{prefix.active ? "Активен" : "Отключён"}</span></article>)}
-                    <form className="admin-inline-form" onSubmit={createManagedPrefix}>
-                      <input value={adminNewPrefix} maxLength={24} onChange={(event) => setAdminNewPrefix(event.target.value.toUpperCase())} placeholder="Название префикса"/>
-                      <button className="primary-button">Создать</button>
+                    <div className="admin-section-heading audit-heading"><h2>Пользователи и права</h2></div>
+                    <form className="admin-user-search" onSubmit={searchManagedUsers}>
+                      <input value={adminUserQuery} maxLength={40} onChange={(event) => setAdminUserQuery(event.target.value)} placeholder="@username или никнейм" aria-label="Поиск пользователя"/>
+                      <button className="primary-button" disabled={adminUserSearchState === "loading"}>{adminUserSearchState === "loading" ? "Ищем…" : "Найти"}</button>
                     </form>
+                    {adminUserError && <p className="error-message" role="alert">{adminUserError}</p>}
+                    {adminUserResults.length > 0 && <div className="admin-user-results">
+                      {adminUserResults.map((user) => <button type="button" className="admin-user-result" key={user.userId} aria-pressed={adminSelectedUser?.userId === user.userId} onClick={() => { setAdminSelectedUser(user); setAdminSelectedRole(user.role); setAdminUserError(""); }}>
+                        <span><b>{user.displayName}</b><small>@{user.username}</small></span>
+                        <span>{user.role === "owner" ? "Владелец" : user.role === "admin" ? "Администратор" : user.role === "moderator" ? "Модератор" : "Участник"}</span>
+                      </button>)}
+                    </div>}
+                    {adminSelectedUser && <>
+                      <div className="admin-selected-user">
+                        <b>{adminSelectedUser.displayName}</b>
+                        <span>@{adminSelectedUser.username}</span>
+                      </div>
+                      <label className="admin-reason">Причина действия
+                        <input value={adminActionReason} maxLength={200} onChange={(event) => setAdminActionReason(event.target.value)} placeholder="Например: помощь с модерацией"/>
+                      </label>
+                      <label className="admin-reason">Срок нового префикса
+                        <select value={adminPrefixDuration} onChange={(event) => setAdminPrefixDuration(event.target.value)}>
+                          <option value="0">Без срока</option>
+                          <option value="7">7 дней</option>
+                          <option value="30">30 дней</option>
+                          <option value="90">90 дней</option>
+                          <option value="365">365 дней</option>
+                        </select>
+                      </label>
+                      {permissions.canManageRoles && <div className="admin-user-role">
+                        <label>Роль
+                          <select value={adminSelectedRole} disabled={adminUserBusy || adminSelectedUser.userId === profileData?.userId || adminSelectedUser.role === "owner" || (permissions.role === "admin" && adminSelectedUser.role === "admin")} onChange={(event) => setAdminSelectedRole(event.target.value)}>
+                            <option value="member">Участник</option>
+                            <option value="moderator">Модератор</option>
+                            {permissions.role === "owner" && <option value="admin">Администратор</option>}
+                            {adminSelectedUser.role === "admin" && permissions.role === "admin" && <option value="admin">Администратор</option>}
+                            {adminSelectedUser.role === "owner" && <option value="owner">Владелец</option>}
+                          </select>
+                        </label>
+                        <button type="button" className="secondary-button" disabled={adminUserBusy || adminSelectedRole === adminSelectedUser.role || adminSelectedUser.userId === profileData?.userId || adminSelectedUser.role === "owner" || (permissions.role === "admin" && adminSelectedUser.role === "admin")} onClick={saveManagedRole}>
+                          {adminUserBusy ? "Сохраняем…" : "Изменить роль"}
+                        </button>
+                      </div>}
+                      <div className="admin-user-prefixes">
+                        <b>Выданные префиксы</b>
+                        {adminPrefixes.filter((prefix) => prefix.active).length === 0
+                          ? <p className="muted">Сначала создайте активный префикс.</p>
+                          : adminPrefixes.filter((prefix) => prefix.active).map((prefix) => {
+                            const assigned = adminSelectedUser.prefixes.some((item) => item.id === prefix.id);
+                            const canManageTarget = permissions.role === "owner"
+                              ? adminSelectedUser.role !== "owner"
+                              : permissions.role === "admin"
+                                ? !["owner", "admin"].includes(adminSelectedUser.role)
+                                : adminSelectedUser.role === "member";
+                            return <button type="button" className={assigned ? "admin-prefix-assignment assigned" : "admin-prefix-assignment"} key={prefix.id} disabled={adminUserBusy || adminSelectedUser.userId === profileData?.userId || !canManageTarget} onClick={() => toggleManagedPrefix(prefix)}>
+                              <span className="prefix-badge" style={{ color: prefix.color, borderColor: prefix.color }}>{prefix.icon && <span aria-hidden="true">{prefix.icon}</span>}{prefix.name}</span>
+                              <span>{assigned && prefix.expiresAt ? `до ${formatDate(prefix.expiresAt)}` : assigned ? "Снять" : "Выдать"}</span>
+                            </button>;
+                          })}
+                      </div>
+                    </>}
+                    {permissions.canAdministrate && <>
+                      <div className="admin-section-heading audit-heading"><h2>Настройка префиксов</h2><span>{adminPrefixes.length}</span></div>
+                      {adminPrefixes.map((prefix) => {
+                        const edited = { ...prefix, ...adminPrefixEdits[prefix.id] };
+                        return <form className="admin-prefix-editor" key={prefix.id} onSubmit={(event) => saveManagedPrefix(event, prefix)}>
+                          <label>Название
+                            <input value={edited.name} maxLength={24} onChange={(event) => editManagedPrefix(prefix.id, "name", event.target.value.toUpperCase())}/>
+                          </label>
+                          <label>Цвет
+                            <input type="color" value={edited.color} onChange={(event) => editManagedPrefix(prefix.id, "color", event.target.value)} aria-label={`Цвет префикса ${prefix.name}`}/>
+                          </label>
+                          <label>Иконка
+                            <input value={edited.icon || ""} maxLength={12} onChange={(event) => editManagedPrefix(prefix.id, "icon", event.target.value)} placeholder="необязательно"/>
+                          </label>
+                          <label>Порядок
+                            <input type="number" min="0" max="9999" value={edited.sortOrder} onChange={(event) => editManagedPrefix(prefix.id, "sortOrder", event.target.value)}/>
+                          </label>
+                          <label className="admin-prefix-active"><input type="checkbox" checked={Boolean(edited.active)} onChange={(event) => editManagedPrefix(prefix.id, "active", event.target.checked)}/> Активен</label>
+                          <button className="secondary-button" disabled={adminPrefixBusy || !adminPrefixEdits[prefix.id]}>{adminPrefixBusy ? "Сохраняем…" : "Сохранить"}</button>
+                        </form>;
+                      })}
+                      <form className="admin-prefix-create" onSubmit={createManagedPrefix}>
+                        <input value={adminNewPrefix} maxLength={24} onChange={(event) => setAdminNewPrefix(event.target.value.toUpperCase())} placeholder="Название префикса" aria-label="Название нового префикса"/>
+                        <label>Цвет<input type="color" value={adminNewPrefixColor} onChange={(event) => setAdminNewPrefixColor(event.target.value)}/></label>
+                        <input value={adminNewPrefixIcon} maxLength={12} onChange={(event) => setAdminNewPrefixIcon(event.target.value)} placeholder="Иконка (необязательно)" aria-label="Иконка префикса"/>
+                        <label>Порядок<input type="number" min="0" max="9999" value={adminNewPrefixOrder} onChange={(event) => setAdminNewPrefixOrder(event.target.value)}/></label>
+                        <button className="primary-button" disabled={adminPrefixBusy || !adminNewPrefix.trim()}>{adminPrefixBusy ? "Создаём…" : "Создать префикс"}</button>
+                      </form>
+                    </>}
                   </>}
                   {permissions.canViewAudit && <>
                     <div className="admin-section-heading audit-heading"><h2>Журнал действий</h2><span>{moderationLog.length}</span></div>
@@ -1382,7 +1597,7 @@ function App() {
                 : postState === "error" ? <div className="panel state-panel" role="alert"><p>{postError}</p><button className="primary-button" onClick={() => setReloadPost((value) => value + 1)}>Повторить</button></div>
                   : selectedPost && <>
                     <article className="post-card detail-card">
-                      <div className="post-header">{selectedPost.avatarUrl ? <img className="profile-avatar" src={selectedPost.avatarUrl} alt="" /> : <span className="anonymous-avatar" aria-hidden="true">{(selectedPost.author || "У").slice(0, 1).toUpperCase()}</span>}<div className="post-author"><button type="button" className="author-link" onClick={() => openUser(selectedPost.authorId)}><b>{selectedPost.author || "Участник"}</b></button><span>{selectedPost.username ? `@${selectedPost.username} · ` : ""}{selectedPost.section || "Общее"} · {formatDate(selectedPost.createdAt)}</span></div></div>
+                      <div className="post-header">{selectedPost.avatarUrl ? <img className="profile-avatar" src={selectedPost.avatarUrl} alt="" /> : <span className="anonymous-avatar" aria-hidden="true">{(selectedPost.author || "У").slice(0, 1).toUpperCase()}</span>}<div className="post-author"><button type="button" className="author-link" onClick={() => openUser(selectedPost.authorId)}><b>{selectedPost.author || "Участник"}</b></button><PrefixBadges prefixes={selectedPost.prefixes}/><span>{selectedPost.username ? `@${selectedPost.username} · ` : ""}{selectedPost.section || "Общее"} · {formatDate(selectedPost.createdAt)}</span></div></div>
                       {editingPost ? <form className="edit-form" onSubmit={savePostEdit}>
                         <textarea value={editDraft} maxLength={POST_LIMIT} disabled={savingEdit} onChange={(event) => setEditDraft(event.target.value)} aria-label="Текст публикации"/>
                         <label>Тематический раздел (необязательно)<input maxLength={40} disabled={savingEdit} value={editSection} onChange={(event) => setEditSection(event.target.value)}/></label>
@@ -1453,7 +1668,7 @@ function App() {
                 : feedState === "error" ? <section className="panel state-panel" role="alert"><p>{feedError}</p><button className="primary-button" onClick={() => setReloadFeed((value) => value + 1)}>Повторить загрузку</button></section>
                   : visiblePosts.length === 0 ? <div className="panel empty-panel"><Home size={30}/><h2>{feedItems.length ? "Ничего не найдено" : active === "saved" ? "Закладок пока нет" : "Пока нет публикаций"}</h2><p className="muted">{feedItems.length ? "Измените поисковый запрос." : active === "saved" ? "Сохранённые публикации появятся здесь." : "Создайте первую анонимную публикацию."}</p>{active === "feed" && <button className="primary-button" onClick={openComposer}><Plus size={18}/> Создать запись</button>}</div>
                     : visiblePosts.map((post) => <article className="post-card" key={post.id}>
-                      <div className="post-header">{post.avatarUrl ? <img className="profile-avatar" src={post.avatarUrl} alt="" /> : <span className="anonymous-avatar" aria-hidden="true">{(post.author || "У").slice(0, 1).toUpperCase()}</span>}<div className="post-author"><button type="button" className="author-link" onClick={() => openUser(post.authorId)}><b>{post.author || "Участник"}</b></button><span>{post.username ? `@${post.username} · ` : ""}{post.section || "Общее"} · {formatDate(post.createdAt)}</span></div></div>
+                      <div className="post-header">{post.avatarUrl ? <img className="profile-avatar" src={post.avatarUrl} alt="" /> : <span className="anonymous-avatar" aria-hidden="true">{(post.author || "У").slice(0, 1).toUpperCase()}</span>}<div className="post-author"><button type="button" className="author-link" onClick={() => openUser(post.authorId)}><b>{post.author || "Участник"}</b></button><PrefixBadges prefixes={post.prefixes}/><span>{post.username ? `@${post.username} · ` : ""}{post.section || "Общее"} · {formatDate(post.createdAt)}</span></div></div>
                       {post.mediaUrl && <img className="post-media post-media--feed" src={post.mediaUrl} alt="" />}
                       <button className="post-open" onClick={() => openPost(post.id)} aria-label="Открыть публикацию">{post.body}</button>
                       <div className="post-actions">
@@ -1489,7 +1704,7 @@ function App() {
               return;
             }
             try {
-              setDraftMediaUrl(await resizeImageFile(file, 1200));
+              setDraftMediaUrl(await resizeImageFile(file, 1200, MAX_POST_IMAGE_DATA_URL_LENGTH));
             } catch (error) {
               setPublishError(errorMessage(error));
             }

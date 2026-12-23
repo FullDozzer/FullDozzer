@@ -1,6 +1,9 @@
 import { cache, db, EndpointError } from 'sdk';
 import { and, count, eq, inArray, isNull } from 'sdk/db';
-import { bookmarks, blocks, comments, follows, posts, publicProfiles, reactions, roleAssignments, users, moderationLog, notifications } from '../schema.js';
+import {
+  bookmarks, blocks, comments, follows, posts, publicProfiles, reactions,
+  roleAssignments, users, moderationLog, notifications, prefixes, userPrefixes,
+} from '../schema.js';
 
 export const MAX_POST_LENGTH = 5000;
 export const MAX_COMMENT_LENGTH = 3000;
@@ -94,6 +97,48 @@ export async function requireRole(userId, allowedRoles) {
     throw new EndpointError('Недостаточно полномочий.', { code: 'FORBIDDEN' });
   }
   return role;
+}
+
+export async function getPrefixesForUsers(userIds) {
+  const ids = [...new Set(userIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (ids.length === 0) return new Map();
+
+  const assignments = await db.select().from(userPrefixes)
+    .where(inArray(userPrefixes.userId, ids)).all();
+  const prefixIds = [...new Set(assignments.map((assignment) => assignment.prefixId))];
+  const availablePrefixes = prefixIds.length
+    ? await db.select().from(prefixes)
+      .where(and(inArray(prefixes.id, prefixIds), eq(prefixes.active, 1))).all()
+    : [];
+  const prefixById = new Map(availablePrefixes.map((prefix) => [prefix.id, {
+    id: prefix.id,
+    name: prefix.name,
+    color: prefix.color,
+    icon: prefix.icon,
+    sortOrder: prefix.sortOrder,
+  }]));
+  const assignedByUser = new Map(ids.map((id) => [id, []]));
+
+  for (const assignment of assignments) {
+    if (assignment.expiresAt) {
+      const expiresAt = assignment.expiresAt instanceof Date
+        ? assignment.expiresAt.getTime()
+        : Number(assignment.expiresAt) * 1000;
+      if (expiresAt <= Date.now()) continue;
+    }
+    const prefix = prefixById.get(assignment.prefixId);
+    if (prefix) {
+      assignedByUser.get(assignment.userId)?.push({
+        ...prefix,
+        expiresAt: assignment.expiresAt || null,
+      });
+    }
+  }
+
+  for (const assigned of assignedByUser.values()) {
+    assigned.sort((left, right) => left.sortOrder - right.sortOrder || left.id - right.id);
+  }
+  return assignedByUser;
 }
 
 export async function isBlockedBetween(firstUserId, secondUserId) {
@@ -247,7 +292,7 @@ export async function hydratePosts(rows, viewerId) {
   if (rows.length === 0) return [];
   const postIds = rows.map((post) => post.id);
   const authorIds = [...new Set(rows.map((post) => post.authorId))];
-  const [reactionCounts, commentCounts, ownReactions, ownBookmarks, profiles] = await Promise.all([
+  const [reactionCounts, commentCounts, ownReactions, ownBookmarks, profiles, userPrefixMap] = await Promise.all([
     db.select({ postId: reactions.postId, total: count() })
       .from(reactions)
       .where(inArray(reactions.postId, postIds))
@@ -272,6 +317,7 @@ export async function hydratePosts(rows, viewerId) {
       displayName: publicProfiles.displayName,
       avatarUrl: publicProfiles.avatarUrl,
     }).from(publicProfiles).where(inArray(publicProfiles.userId, authorIds)).all(),
+    getPrefixesForUsers(authorIds),
   ]);
   const reactionCountByPostId = new Map(reactionCounts.map((row) => [row.postId, Number(row.total)]));
   const commentCountByPostId = new Map(commentCounts.map((row) => [row.postId, Number(row.total)]));
@@ -293,6 +339,7 @@ export async function hydratePosts(rows, viewerId) {
     author: profileByUserId.get(post.authorId)?.displayName || 'Участник',
     username: profileByUserId.get(post.authorId)?.username || null,
     avatarUrl: profileByUserId.get(post.authorId)?.avatarUrl || null,
+    prefixes: userPrefixMap.get(post.authorId) || [],
     isMine: post.authorId === viewerId,
     likes: reactionCountByPostId.get(post.id) ?? 0,
     comments: commentCountByPostId.get(post.id) ?? 0,
@@ -304,12 +351,15 @@ export async function hydratePosts(rows, viewerId) {
 export async function hydrateComments(rows, viewerId) {
   if (rows.length === 0) return [];
   const authorIds = [...new Set(rows.map((comment) => comment.authorId))];
-  const profiles = await db.select({
+  const [profiles, userPrefixMap] = await Promise.all([
+    db.select({
     userId: publicProfiles.userId,
     username: publicProfiles.username,
     displayName: publicProfiles.displayName,
     avatarUrl: publicProfiles.avatarUrl,
-  }).from(publicProfiles).where(inArray(publicProfiles.userId, authorIds)).all();
+    }).from(publicProfiles).where(inArray(publicProfiles.userId, authorIds)).all(),
+    getPrefixesForUsers(authorIds),
+  ]);
   const profileByUserId = new Map(profiles.map((profile) => [profile.userId, profile]));
   return rows.map((comment) => ({
     id: comment.id,
@@ -321,6 +371,7 @@ export async function hydrateComments(rows, viewerId) {
     author: profileByUserId.get(comment.authorId)?.displayName || 'Участник',
     username: profileByUserId.get(comment.authorId)?.username || null,
     avatarUrl: profileByUserId.get(comment.authorId)?.avatarUrl || null,
+    prefixes: userPrefixMap.get(comment.authorId) || [],
     isMine: comment.authorId === viewerId,
     replies: [],
   }));

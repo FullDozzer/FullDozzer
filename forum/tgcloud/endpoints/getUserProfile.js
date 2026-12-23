@@ -1,7 +1,13 @@
 import { db, EndpointError } from 'sdk';
 import { and, count, eq, isNull } from 'sdk/db';
 import { follows, posts, publicProfiles } from '../schema.js';
-import { getUserId, isBlockedBetween, isFollowing, requireInputObject } from '../lib/forum.js';
+import {
+  getPrefixesForUsers,
+  getUserId,
+  isBlockedBetween,
+  isFollowing,
+  requireInputObject,
+} from '../lib/forum.js';
 
 export default async function (input, ctx) {
   requireInputObject(input);
@@ -41,13 +47,14 @@ export default async function (input, ctx) {
     };
   }
 
-  const [followerRow, followingRow, postRow] = await Promise.all([
+  const [followerRow, followingRow, postRow, userPrefixMap] = await Promise.all([
     db.select({ total: count() }).from(follows)
       .where(and(eq(follows.followeeId, profile.userId), eq(follows.status, 'following'))).get(),
     db.select({ total: count() }).from(follows)
       .where(and(eq(follows.followerId, profile.userId), eq(follows.status, 'following'))).get(),
     db.select({ total: count() }).from(posts)
       .where(and(eq(posts.authorId, profile.userId), isNull(posts.deletedAt))).get(),
+    getPrefixesForUsers([profile.userId]),
   ]);
 
   return {
@@ -55,6 +62,7 @@ export default async function (input, ctx) {
     username: profile.username,
     displayName: profile.displayName,
     avatarUrl: profile.avatarUrl,
+    prefixes: userPrefixMap.get(profile.userId) || [],
     bio: profile.bio,
     isPrivate: false,
     stats: {

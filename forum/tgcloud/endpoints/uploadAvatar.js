@@ -14,8 +14,8 @@ export default async function (input, ctx) {
   if (!match) {
     throw new EndpointError('Допустимые форматы аватара: JPEG, PNG или WebP.', { code: 'INVALID_AVATAR_FORMAT' });
   }
-  if (dataUrl.length > 900_000) {
-    throw new EndpointError('Аватар слишком большой.', { code: 'AVATAR_TOO_LARGE' });
+  if (dataUrl.length > 150_000) {
+    throw new EndpointError('Аватар слишком большой после сжатия. Выберите фото поменьше.', { code: 'AVATAR_TOO_LARGE' });
   }
   await db.update(publicProfiles).set({ avatarUrl: dataUrl })
     .where(eq(publicProfiles.userId, userId)).run();

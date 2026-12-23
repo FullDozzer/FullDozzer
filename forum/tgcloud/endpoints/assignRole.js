@@ -1,6 +1,6 @@
 import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
-import { roleAssignments } from '../schema.js';
+import { publicProfiles, roleAssignments } from '../schema.js';
 import { getPositiveId, getRole, getUserId, requireInputObject, requireRole, writeAudit } from '../lib/forum.js';
 
 export default async function (input, ctx) {
@@ -9,6 +9,11 @@ export default async function (input, ctx) {
   await requireRole(actorId, ['owner', 'admin']);
   const targetId = getPositiveId(input, 'userId');
   const role = typeof input.role === 'string' ? input.role : '';
+  const targetProfile = await db.select().from(publicProfiles)
+    .where(eq(publicProfiles.userId, targetId)).get();
+  if (!targetProfile) {
+    throw new EndpointError('Пользователь не найден.', { code: 'USER_NOT_FOUND' });
+  }
 
   if (targetId === actorId) {
     throw new EndpointError('Нельзя назначать роль самому себе.', { code: 'SELF_ROLE_CHANGE' });
@@ -22,8 +27,8 @@ export default async function (input, ctx) {
   if (targetRole === 'owner') {
     throw new EndpointError('Роль владельца нельзя изменять.', { code: 'OWNER_PROTECTED' });
   }
-  if (actorRole === 'admin' && role === 'admin' && targetRole !== 'member') {
-    throw new EndpointError('Администратор не может назначать эту роль.', { code: 'ROLE_LIMITED' });
+  if (actorRole === 'admin' && (targetRole === 'admin' || role === 'admin')) {
+    throw new EndpointError('Назначать и изменять роль администратора может только владелец.', { code: 'ROLE_LIMITED' });
   }
 
   await db.run(

@@ -22,8 +22,8 @@ export default async function (input, ctx) {
   const mediaUrl = typeof input.mediaUrl === 'string' ? input.mediaUrl : null;
   if (mediaUrl) {
     if (!/^data:image\/(jpeg|png|webp);base64,[a-zA-Z0-9+/=\r\n]+$/.test(mediaUrl)
-      || mediaUrl.length > 1_500_000) {
-      throw new EndpointError('Изображение должно быть JPEG, PNG или WebP размером до 1 МБ.', { code: 'INVALID_MEDIA' });
+      || mediaUrl.length > 400_000) {
+      throw new EndpointError('Изображение должно быть JPEG, PNG или WebP и пройти сжатие до 300 КБ.', { code: 'INVALID_MEDIA' });
     }
   }
   if (!['post', 'question', 'news', 'announcement', 'poll'].includes(postType)) {
